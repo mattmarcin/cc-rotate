@@ -124,7 +124,7 @@ fn swaps_logins(dir: &Path) -> bool {
         .and_then(|s| s.get("command"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    command.contains("cc-rotate-ctl")
+    crate::setup::command_runs_ctl(command)
         && command.contains("statusline")
         && !command.contains("--observe")
 }
