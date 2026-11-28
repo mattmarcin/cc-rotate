@@ -4249,7 +4249,10 @@ mod tests {
 
         assert!(s.rename_account(b, "work").is_err());
         let err = s.rename_account(b, "WORK").unwrap_err().to_string();
-        assert!(err.contains("Another account is already named WORK"), "{err}");
+        assert!(
+            err.contains("Another account is already named WORK"),
+            "{err}"
+        );
         assert_eq!(s.account(b).unwrap().unwrap().label, "home");
 
         s.rename_account(a, "Work").unwrap();

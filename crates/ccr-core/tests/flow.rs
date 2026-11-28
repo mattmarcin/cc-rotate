@@ -715,7 +715,10 @@ fn dead_login_with_exhausted_pool_keeps_account_active_and_resumes_on_reset() {
     );
     assert_eq!(count_kind(kind::DEAD_LOGIN), 1);
     assert_eq!(count_kind(kind::POOL_EXHAUSTED), 1);
-    assert_eq!(store.account(a).unwrap().unwrap().state, AccountState::Active);
+    assert_eq!(
+        store.account(a).unwrap().unwrap().state,
+        AccountState::Active
+    );
 
     // Once another account has room again, the next retry swaps to it and marks `a` NeedsLogin.
     store

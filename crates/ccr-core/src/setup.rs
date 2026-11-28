@@ -341,9 +341,10 @@ pub fn stop_failure_hook_current(settings: &Value) -> bool {
                     .and_then(Value::as_array)
                     .is_some_and(|hooks| {
                         hooks.iter().any(|h| {
-                            h.get("command").and_then(Value::as_str).is_some_and(|c| {
-                                command_runs_ctl(c) && c.contains("stop-failure")
-                            }) && h.get("asyncRewake").and_then(Value::as_bool) == Some(true)
+                            h.get("command")
+                                .and_then(Value::as_str)
+                                .is_some_and(|c| command_runs_ctl(c) && c.contains("stop-failure"))
+                                && h.get("asyncRewake").and_then(Value::as_bool) == Some(true)
                         })
                     })
             })
@@ -1041,7 +1042,8 @@ mod tests {
         let profile = root.path().join("rot");
         std::fs::create_dir_all(&template).unwrap();
         std::fs::create_dir_all(&profile).unwrap();
-        let user_group = json!({"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]});
+        let user_group =
+            json!({"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]});
         let old_stop = json!({"matcher": "rate_limit", "hooks": [
             {"type": "command", "command": format!("{short_cmd} hook stop-failure"), "timeout": 60}
         ]});

@@ -542,15 +542,9 @@ fn warm_up_with(
     prompt: &dyn Fn(&Path) -> Result<Run>,
     run: &dyn Fn(&Path) -> Result<Run>,
 ) -> Result<WarmOutcome> {
-    warm_up_with_keychain(
-        store,
-        paths,
-        account_id,
-        trigger,
-        prompt,
-        run,
-        &|| keychain_usable(paths),
-    )
+    warm_up_with_keychain(store, paths, account_id, trigger, prompt, run, &|| {
+        keychain_usable(paths)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -626,14 +620,9 @@ fn check_with(
     trigger: Trigger,
     run: &dyn Fn(&Path) -> Result<Run>,
 ) -> Result<CheckOutcome> {
-    check_with_keychain(
-        store,
-        paths,
-        account_id,
-        trigger,
-        run,
-        &|| keychain_usable(paths),
-    )
+    check_with_keychain(store, paths, account_id, trigger, run, &|| {
+        keychain_usable(paths)
+    })
 }
 
 fn check_with_keychain(
