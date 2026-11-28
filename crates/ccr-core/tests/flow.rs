@@ -425,6 +425,155 @@ fn swap_waits_for_claude_credentials_write_lock() {
     assert!(!env.paths.storage_lock().exists(), "lock released");
 }
 
+/// Waiting on Claude Code's profile locks must not leave stale timestamps in META_LAST_SWAP_AT
+/// or META_ACTIVE_SINCE.
+#[test]
+fn swap_timestamps_reflect_commit_time_after_lock_wait() {
+    let env = Env::new();
+    let (store, a, b, _) = pool(&env);
+    let holder = DirLock::acquire(
+        &env.paths.refresh_lock(),
+        LockOptions::claude(Duration::ZERO),
+    )
+    .unwrap();
+    let target_lock = env.paths.account_lock(b);
+    let refresher = std::thread::spawn(move || {
+        while !target_lock.exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let released_at = time::now_ms();
+        drop(holder);
+        released_at
+    });
+
+    let out = swap::run(&store, &env.paths, &manual(Some(b))).unwrap();
+    let released_at = refresher.join().unwrap();
+    assert_eq!(
+        out,
+        SwapOutcome::Swapped {
+            from: Some(a),
+            to: b
+        }
+    );
+    assert!(
+        store.meta_i64(swap::META_LAST_SWAP_AT).unwrap().unwrap() >= released_at,
+        "META_LAST_SWAP_AT must be fresh at commit"
+    );
+    assert!(
+        store.meta_i64(swap::META_ACTIVE_SINCE).unwrap().unwrap() >= released_at,
+        "META_ACTIVE_SINCE must be fresh at commit"
+    );
+}
+
+/// If a manual `/login` adopted by the status line makes another account active while a swap
+/// waits for locks, the swap must abort as Skipped without overwriting the old account's stored
+/// login or the profile's new login.
+#[test]
+fn swap_aborts_when_manual_login_changes_active_account_during_swap() {
+    let env = Env::new();
+    let (store, a, b, c) = pool(&env);
+    let config = env.paths.profile_config();
+    std::fs::write(
+        &config,
+        json!({"oauthAccount": {"accountUuid": "ua"}}).to_string(),
+    )
+    .unwrap();
+    statusline::tick(&store, &env.paths, &StatusInput::default(), time::now_ms()).unwrap();
+
+    let holder = DirLock::acquire(
+        &env.paths.refresh_lock(),
+        LockOptions::claude(Duration::ZERO),
+    )
+    .unwrap();
+    let paths = env.paths.clone();
+    let adopter = std::thread::spawn(move || {
+        // Wait until `swap::run` has read `active = a` and locked target `b`, so it is waiting
+        // on `refresh_lock` when `adopt_manual_login` switches the active account to `c`.
+        while !paths.account_lock(b).exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        credfile::write_oauth(&paths.credentials_file(), &oauth("c-manual")).unwrap();
+        std::fs::write(
+            paths.profile_config(),
+            json!({"oauthAccount": {"accountUuid": "uc"}}).to_string(),
+        )
+        .unwrap();
+        let s = Store::open(&paths.store_db()).unwrap();
+        statusline::tick(&s, &paths, &StatusInput::default(), time::now_ms()).unwrap();
+        drop(holder);
+    });
+
+    let out = swap::run(&store, &env.paths, &manual(Some(b))).unwrap();
+    adopter.join().unwrap();
+    assert!(
+        matches!(&out, SwapOutcome::Skipped { why } if why.contains("already changed")),
+        "{out:?}"
+    );
+    assert_eq!(store.active_account().unwrap().unwrap().id, c);
+    assert_eq!(
+        store.credential(a).unwrap().unwrap().oauth["refreshToken"],
+        "refresh-a1",
+        "stale active account's stored login must not be overwritten"
+    );
+    assert_eq!(
+        store.credential(c).unwrap().unwrap().oauth["refreshToken"],
+        "refresh-c-manual"
+    );
+    assert_eq!(refresh_of(&env.file_doc()), "refresh-c-manual");
+    assert!(swap::pending_swap(&store).unwrap().is_none());
+}
+
+/// When one ready account was passed over as busy and the next pick turns out used up under its
+/// lock, the swap skips instead of declaring the pool exhausted.
+#[test]
+fn passed_over_ready_account_after_target_lock_skips_instead_of_exhausting() {
+    let env = Env::new();
+    let (store, a, b, c) = pool(&env);
+    store.set_setting("strict_order", Some("true")).unwrap();
+    store.set_order(&[b, c, a]).unwrap();
+
+    // A live scratch profile for `b` makes `usage_check::recover(b)` report Busy immediately,
+    // so `b` is passed over while still ready.
+    let scratch_b = env
+        .paths
+        .staging_root()
+        .join(format!("check-{b}-{}-live", time::now_ms()));
+    std::fs::create_dir_all(&scratch_b).unwrap();
+    let me = std::process::id();
+    let started = ccr_core::process::start_time(me).unwrap_or_default();
+    std::fs::write(scratch_b.join("claude.pid"), format!("{me} {started}")).unwrap();
+
+    // Hold `c`'s account lock so `swap::run` picks `c`, waits for its lock, and then sees `c`
+    // over its limit once the lock is released.
+    let c_lock = DirLock::acquire(
+        &env.paths.account_lock(c),
+        LockOptions::claude(Duration::ZERO),
+    )
+    .unwrap();
+    let paths = env.paths.clone();
+    let finisher = std::thread::spawn(move || {
+        while !paths.swap_lock().exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let s = Store::open(&paths.store_db()).unwrap();
+        s.record_sample(&sample(c, 100.0, 10.0)).unwrap();
+        drop(c_lock);
+    });
+
+    let out = swap::run(&store, &env.paths, &manual(None)).unwrap();
+    finisher.join().unwrap();
+    assert_eq!(
+        out,
+        SwapOutcome::Skipped {
+            why: "the accounts that could take over are being checked".into()
+        }
+    );
+    assert!(store.last_event_of(kind::POOL_EXHAUSTED).unwrap().is_none());
+}
+
 #[test]
 fn tick_records_usage_and_requests_swap_at_threshold() {
     let env = Env::new();
@@ -508,6 +657,96 @@ fn dead_login_triggers_swap_and_marks_needs_login() {
         "dead tokens are never stored"
     );
     assert_ne!(store.active_account().unwrap().unwrap().id, a);
+}
+
+/// A dead login with an exhausted pool leaves the account active (so automatic retries can swap
+/// once another account resets), throttles retries, and does not spam pool_exhausted events.
+#[test]
+fn dead_login_with_exhausted_pool_keeps_account_active_and_resumes_on_reset() {
+    let env = Env::new();
+    let (store, a, b, c) = pool(&env);
+    let now = time::now_ms();
+    store.record_sample(&sample(b, 100.0, 10.0)).unwrap();
+    store.record_sample(&sample(c, 100.0, 10.0)).unwrap();
+    statusline::tick(&store, &env.paths, &StatusInput::default(), now).unwrap();
+    credfile::write_oauth(
+        &env.cred_file(),
+        &json!({"accessToken": "", "refreshToken": "", "expiresAt": 0}),
+    )
+    .unwrap();
+
+    let r = statusline::tick(&store, &env.paths, &StatusInput::default(), now + 100).unwrap();
+    let req = r.swap.expect("dead login requests a swap");
+    assert_eq!(req.reason, Reason::DeadLogin);
+    assert_eq!(
+        swap::run(&store, &env.paths, &req).unwrap(),
+        SwapOutcome::PoolExhausted
+    );
+    assert_eq!(
+        store.account(a).unwrap().unwrap().state,
+        AccountState::Active,
+        "account stays active while no other account can take over"
+    );
+    let count_kind = |k: &str| {
+        store
+            .events(100)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == k)
+            .count()
+    };
+    assert_eq!(count_kind(kind::DEAD_LOGIN), 1);
+    assert_eq!(count_kind(kind::POOL_EXHAUSTED), 1);
+
+    // Retries are spaced out by REQUEST_INTERVAL_MS so background syncs do not loop.
+    assert!(
+        statusline::sync_at(&store, &env.paths, now + 5_000)
+            .unwrap()
+            .is_none()
+    );
+    // After the interval, sync retries once; while still exhausted it must not spam events.
+    let retry = statusline::sync_at(&store, &env.paths, now + 31_000)
+        .unwrap()
+        .expect("retries dead login after request interval");
+    assert_eq!(retry.reason, Reason::DeadLogin);
+    assert_eq!(
+        swap::run(&store, &env.paths, &retry).unwrap(),
+        SwapOutcome::PoolExhausted
+    );
+    assert_eq!(count_kind(kind::DEAD_LOGIN), 1);
+    assert_eq!(count_kind(kind::POOL_EXHAUSTED), 1);
+    assert_eq!(
+        store.account(a).unwrap().unwrap().state,
+        AccountState::Active
+    );
+
+    // Once another account has room again, the next retry swaps to it and marks `a` NeedsLogin.
+    store
+        .record_sample(&Sample {
+            ts: time::now_ms() + 100,
+            account_id: b,
+            profile: usage_check::SOURCE.into(),
+            session_id: None,
+            model: None,
+            windows: vec![window("five_hour", 0.0, time::now_s() + 5 * 3600)],
+        })
+        .unwrap();
+    let resume = statusline::sync_at(&store, &env.paths, now + 62_000)
+        .unwrap()
+        .expect("swaps once another account is ready");
+    assert_eq!(resume.reason, Reason::DeadLogin);
+    assert_eq!(
+        swap::run(&store, &env.paths, &resume).unwrap(),
+        SwapOutcome::Swapped {
+            from: Some(a),
+            to: b
+        }
+    );
+    assert_eq!(
+        store.account(a).unwrap().unwrap().state,
+        AccountState::NeedsLogin
+    );
+    assert_eq!(store.active_account().unwrap().unwrap().id, b);
 }
 
 #[test]
@@ -2170,6 +2409,26 @@ fn an_account_left_at_a_shown_limit_is_switched_back_to_once_it_resets() {
         (req.from, req.reason),
         (Some(c), Reason::PreferredAvailable)
     );
+}
+
+/// A reading taken before the stop that showed an older limit whose reset had already passed by
+/// the stop does not explain the stop: the account may have stopped on a new window, so it must
+/// be held.
+#[test]
+fn a_stop_after_a_previously_shown_limit_reset_still_holds_the_account() {
+    let env = Env::new();
+    // `stopped_on_a` records the sample 60s before the stop; a reset 30s before the stop was in
+    // the future at the sample's time (so it was blocking then) but had already passed by the
+    // stop.
+    let (store, a, _) = stopped_on_a(&env, 100.0, -30);
+    assert!(
+        statusline::sync(&store, &env.paths).unwrap().is_none(),
+        "a must be held instead of switching right back"
+    );
+    let now_s = time::now_s();
+    let (pool, _) = swap::load_pool(&store, now_s).unwrap();
+    let held = pool.iter().find(|c| c.account.id == a).unwrap();
+    assert!(held.on_stop_hold(now_s), "{held:?}");
 }
 
 /// The hold on an account left at a stop ends after `LEFT_AT_STOP_HOLD_MS`, with no new reading.

@@ -240,7 +240,7 @@ fn build_settings(
     let downstream = original
         .pointer("/statusLine/command")
         .and_then(Value::as_str)
-        .filter(|c| !c.contains("cc-rotate-ctl"))
+        .filter(|c| !command_runs_ctl(c))
         .map(str::to_string);
 
     let mut settings: Value = serde_json::from_str(&rewrite.apply(&original.to_string()))?;
@@ -341,9 +341,10 @@ pub fn stop_failure_hook_current(settings: &Value) -> bool {
                     .and_then(Value::as_array)
                     .is_some_and(|hooks| {
                         hooks.iter().any(|h| {
-                            h.get("command").and_then(Value::as_str).is_some_and(|c| {
-                                c.contains("cc-rotate-ctl") && c.contains("stop-failure")
-                            }) && h.get("asyncRewake").and_then(Value::as_bool) == Some(true)
+                            h.get("command")
+                                .and_then(Value::as_str)
+                                .is_some_and(|c| command_runs_ctl(c) && c.contains("stop-failure"))
+                                && h.get("asyncRewake").and_then(Value::as_bool) == Some(true)
                         })
                     })
             })
@@ -358,9 +359,96 @@ fn set_ctl_hook(hooks: &mut Map<String, Value>, event: &str, group: Value) -> Re
         .or_insert_with(|| json!([]))
         .as_array_mut()
         .with_context(|| format!("settings.hooks.{event} is not an array"))?;
-    list.retain(|g| !g.to_string().contains("cc-rotate-ctl"));
+    list.retain(|g| !hook_group_runs_ctl(g));
     list.push(group);
     Ok(())
+}
+
+/// Whether `program` names `cc-rotate-ctl` (including a Windows 8.3 short name such as
+/// `CC-ROT~1.EXE`, which resolves once canonicalized).
+pub(crate) fn is_ctl_program(program: &str) -> bool {
+    let named = |path: &Path| {
+        path.file_stem().is_some_and(|s| {
+            let s = s.to_string_lossy();
+            if cfg!(windows) {
+                s.eq_ignore_ascii_case("cc-rotate-ctl")
+            } else {
+                s == "cc-rotate-ctl"
+            }
+        })
+    };
+    let path = Path::new(program);
+    // A short name (`CC-ROT~1.EXE`) says what it is once resolved.
+    named(path) || (cfg!(windows) && dunce::canonicalize(path).is_ok_and(|p| named(&p)))
+}
+
+/// The words of a simple command: separated by whitespace, with single quotes taken literally and
+/// double quotes allowing `\"` and `\\`. `None` when it is more than one simple command (pipes,
+/// `;`, `&&`, redirections, substitutions) or a quote is not closed.
+pub(crate) fn shell_words(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => words.extend(word.take()),
+            '\'' => {
+                let w = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => w.push(c),
+                    }
+                }
+            }
+            '"' => {
+                let w = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            n @ ('"' | '\\') => w.push(n),
+                            n => {
+                                w.push('\\');
+                                w.push(n);
+                            }
+                        },
+                        '$' | '`' => return None,
+                        c => w.push(c),
+                    }
+                }
+            }
+            '|' | '&' | ';' | '<' | '>' | '(' | ')' | '$' | '`' => return None,
+            c => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    words.extend(word);
+    Some(words)
+}
+
+/// Whether `command` runs `cc-rotate-ctl` (including when its path is in the Windows 8.3 short
+/// form, such as `CC-ROT~1.EXE`).
+pub(crate) fn command_runs_ctl(command: &str) -> bool {
+    if let Some(words) = shell_words(command)
+        && words.first().is_some_and(|w| is_ctl_program(w))
+    {
+        return true;
+    }
+    command.contains("cc-rotate-ctl")
+}
+
+/// Whether a hook group in `settings.json` has any hook command that runs `cc-rotate-ctl`.
+pub(crate) fn hook_group_runs_ctl(group: &Value) -> bool {
+    group
+        .get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|hooks| {
+            hooks.iter().any(|h| {
+                h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(command_runs_ctl)
+            })
+        })
 }
 
 /// The executable as it should appear at the start of a statusline or hook command.
@@ -902,6 +990,102 @@ mod tests {
                 }
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn recognizes_ctl_commands_and_hook_groups() {
+        for ours in [
+            "cc-rotate-ctl statusline",
+            "/opt/bin/cc-rotate-ctl hook stop-failure",
+            "'/Users/a b/cc-rotate-ctl' hook session-start",
+            "\"C:/Users/a b/cc-rotate-ctl.exe\" statusline",
+            "FOO=1 cc-rotate-ctl statusline",
+        ] {
+            assert!(command_runs_ctl(ours), "{ours}");
+        }
+        for other in [
+            "node status.js",
+            "echo hi",
+            "powershell -File \"C:\\x\\herdr-agent-state.ps1\" session",
+        ] {
+            assert!(!command_runs_ctl(other), "{other}");
+        }
+        let ours = json!({"hooks": [{"type": "command", "command": "/bin/cc-rotate-ctl hook stop-failure"}]});
+        let other = json!({"hooks": [{"type": "command", "command": "echo hi"}]});
+        assert!(hook_group_runs_ctl(&ours));
+        assert!(!hook_group_runs_ctl(&other));
+    }
+
+    /// Setup writes the 8.3 short form (`CC-ROT~1.EXE`) when the install folder has spaces:
+    /// upgrades must replace those hooks rather than duplicating them, and a template's own
+    /// status line must not become downstream.
+    #[cfg(windows)]
+    #[test]
+    fn short_path_hooks_are_replaced_and_recognized() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("Matt Marcin").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ctl = bin.join("cc-rotate-ctl.exe");
+        std::fs::write(&ctl, "").unwrap();
+        let Some(short) = short_path(&ctl) else {
+            // This volume keeps no short names.
+            return;
+        };
+        let short_cmd = paths::forward_slashes(&short);
+        assert!(
+            !short_cmd.contains("cc-rotate-ctl"),
+            "expected an 8.3 short name: {short_cmd}"
+        );
+
+        let template = root.path().join("tpl");
+        let profile = root.path().join("rot");
+        std::fs::create_dir_all(&template).unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+        let user_group =
+            json!({"matcher": "startup", "hooks": [{"type": "command", "command": "echo hi"}]});
+        let old_stop = json!({"matcher": "rate_limit", "hooks": [
+            {"type": "command", "command": format!("{short_cmd} hook stop-failure"), "timeout": 60}
+        ]});
+        let old_start = json!({"matcher": herdr::SESSION_START_MATCHER, "hooks": [
+            {"type": "command", "command": format!("{short_cmd} hook session-start"), "timeout": 5}
+        ]});
+        let existing = json!({
+            "statusLine": {"type": "command", "command": format!("{short_cmd} statusline")},
+            "hooks": {
+                "StopFailure": [old_stop],
+                "SessionStart": [user_group, old_start]
+            }
+        });
+        std::fs::write(template.join("settings.json"), existing.to_string()).unwrap();
+
+        let rewrite = PathRewriter::new(&template, &profile);
+        let (built, downstream) = build_settings(&template, &rewrite, &ctl).unwrap();
+        assert_eq!(
+            downstream, None,
+            "a short-path cc-rotate-ctl status line must not become downstream"
+        );
+        assert_eq!(built["hooks"]["StopFailure"].as_array().unwrap().len(), 1);
+        assert_eq!(built["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
+        assert!(stop_failure_hook_current(&built));
+        assert!(herdr::session_start_hook_installed(&built));
+
+        // Upgrading an existing profile replaces the old short-path hooks in place.
+        std::fs::write(profile.join("settings.json"), existing.to_string()).unwrap();
+        assert!(update_hooks(&profile, &ctl).unwrap());
+        let updated: Value =
+            serde_json::from_str(&std::fs::read_to_string(profile.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(updated["hooks"]["StopFailure"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            updated["hooks"]["SessionStart"].as_array().unwrap().len(),
+            2
+        );
+        assert!(stop_failure_hook_current(&updated));
+        assert!(herdr::session_start_hook_installed(&updated));
+        assert!(
+            !update_hooks(&profile, &ctl).unwrap(),
+            "a second upgrade changes nothing"
         );
     }
 }

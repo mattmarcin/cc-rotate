@@ -1622,11 +1622,20 @@ impl Store {
 
     pub fn rename_account(&self, id: i64, label: &str) -> Result<()> {
         validate_label(label)?;
-        self.conn.execute(
-            "UPDATE accounts SET label = ?2 WHERE id = ?1",
-            params![id, label],
-        )?;
-        Ok(())
+        self.immediate(|s| {
+            // Lookups use COLLATE NOCASE, so labels differing only in case would shadow each other.
+            if s.account_by_label(label)?.is_some_and(|a| a.id != id) {
+                bail!("Another account is already named {label}.");
+            }
+            let n = s.conn.execute(
+                "UPDATE accounts SET label = ?2 WHERE id = ?1",
+                params![id, label],
+            )?;
+            if n == 0 {
+                bail!("account {id} does not exist");
+            }
+            Ok(())
+        })
     }
 
     pub fn remove_account(&self, id: i64) -> Result<()> {
@@ -4226,5 +4235,30 @@ mod tests {
                 .iter()
                 .all(|t| t.path == "/work/new")
         );
+    }
+
+    #[test]
+    fn rename_rejects_case_insensitive_duplicates_and_allows_recasing_self() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s
+            .insert_account("work", &ident("u1"), AccountState::Active)
+            .unwrap();
+        let b = s
+            .insert_account("home", &ident("u2"), AccountState::Parked)
+            .unwrap();
+
+        assert!(s.rename_account(b, "work").is_err());
+        let err = s.rename_account(b, "WORK").unwrap_err().to_string();
+        assert!(
+            err.contains("Another account is already named WORK"),
+            "{err}"
+        );
+        assert_eq!(s.account(b).unwrap().unwrap().label, "home");
+
+        s.rename_account(a, "Work").unwrap();
+        assert_eq!(s.account(a).unwrap().unwrap().label, "Work");
+        s.rename_account(b, "personal").unwrap();
+        assert_eq!(s.account(b).unwrap().unwrap().label, "personal");
+        assert!(s.rename_account(999_999, "ghost").is_err());
     }
 }

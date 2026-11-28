@@ -15,6 +15,8 @@ import {
   type ProjectUsage,
   type Settings,
   type Snapshot,
+  type SwapOutcome,
+  type WeeklyLimit,
   type WeeklyLimitSetting,
   type WindowUsage,
 } from "./api";
@@ -329,12 +331,10 @@ function activeSince(): number | null {
   return state.events.find((e) => (e.kind === "swap" || e.kind === "adopted_login") && e.account_to === id)?.ts ?? null;
 }
 
-const swapNow = () =>
-  act(
-    () => api.swapNow(null),
-    (r) => (r.outcome === "swapped" ? `Swapped to ${labelOf(r.to)}` : r.outcome === "pool_exhausted" ? "No other account is ready" : `No swap: ${r.why}`),
-  );
-const useNow = (a: AccountView) => act(() => api.swapNow(a.id), () => `Swapped to ${a.label}`);
+const swapMessage = (r: SwapOutcome) =>
+  r.outcome === "swapped" ? `Swapped to ${labelOf(r.to)}` : r.outcome === "pool_exhausted" ? "No other account is ready" : `No swap: ${r.why}`;
+const swapNow = () => act(() => api.swapNow(null), swapMessage);
+const useNow = (a: AccountView) => act(() => api.swapNow(a.id), swapMessage);
 const resume = (a: AccountView) => act(() => api.setPaused(a.id, false), () => `Resumed ${a.label}`);
 
 // ---- navigation ------------------------------------------------------------------------
@@ -344,7 +344,7 @@ const isAccount = (id: number) => state.route.page === "account" && state.route.
 
 /** Pages that hold a form are built when opened, so a refresh never undoes what's being typed. */
 let settingsPage: HTMLElement | null = null;
-let accountForm: { id: number; el: HTMLElement } | null = null;
+let accountForm: { id: number; weekly: WeeklyLimit; el: HTMLElement } | null = null;
 let accountHistory: { id: number; hist: AccountHistory | null; failed: boolean } | null = null;
 
 function go(route: Route) {
@@ -944,7 +944,11 @@ function accountSettings(a: AccountView): HTMLElement {
         const value = (e.target as HTMLSelectElement).value as WeeklyLimitSetting;
         api
           .setWeeklyLimit(a.id, value)
-          .then(() => (say("Weekly limit saved"), refresh()))
+          .then(() => {
+            accountForm = null;
+            say("Weekly limit saved");
+            return refresh();
+          })
           .catch((err) => say(String(err), "error"));
       },
     },
@@ -1052,7 +1056,9 @@ function renderAccount(id: number) {
     rerender(slots.live, h("p", { class: "muted" }, state.snap ? "This account was removed." : "Loading…"));
     return;
   }
-  if (accountForm?.id !== id) accountForm = { id, el: accountSettings(a) };
+  if (accountForm?.id !== id || accountForm.weekly !== a.weekly.effective) {
+    accountForm = { id, weekly: a.weekly.effective, el: accountSettings(a) };
+  }
   mount(slots.live, accountForm.el);
   rerender(slots.live, accountLive(a));
 }
@@ -1517,6 +1523,7 @@ function openLogin(account: AccountView | null) {
         status.textContent = p.message ?? "Sign-in didn't finish.";
         start.disabled = false;
         start.textContent = "Try again";
+        form.querySelectorAll("input").forEach((i) => (i.disabled = false));
         cancel.textContent = "Close";
         break;
       case "cancelled":

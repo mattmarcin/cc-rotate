@@ -42,11 +42,11 @@ function Install-Exe($name) {
     Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
   }
   try {
-    Copy-Item $source $target -Force
+    Copy-Item -LiteralPath $source -Destination $target -Force
   } catch {
     $old = "$target.$([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')).old"
-    Move-Item -LiteralPath $target $old
-    Copy-Item $source $target -Force
+    Move-Item -LiteralPath $target -Destination $old
+    Copy-Item -LiteralPath $source -Destination $target -Force
   }
 }
 

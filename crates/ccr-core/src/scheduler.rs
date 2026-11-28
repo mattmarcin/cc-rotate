@@ -766,7 +766,7 @@ pub fn decide(
         .iter()
         .find(|c| c.account.state == AccountState::Active)?;
     if dead_login {
-        return Some(Reason::DeadLogin);
+        return (!timing.throttled(Reason::DeadLogin)).then_some(Reason::DeadLogin);
     }
     if let Some((reason, _)) = threshold_trigger(active) {
         return (thresholds && !timing.throttled(reason)).then_some(reason);

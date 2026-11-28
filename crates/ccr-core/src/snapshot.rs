@@ -209,10 +209,10 @@ pub fn snapshot_at(store: &Store, paths: &Paths, now_ms: i64) -> Result<Snapshot
     let next_available_at = usable.iter().filter_map(|c| c.blocked_until()).min();
     let day_ago = now_ms - 86_400_000;
     let swaps_24h = store
-        .events(500)?
+        .events_of_kind_since(kind::SWAP, day_ago)?
         .iter()
         // A swap with no outgoing account is the first activation, not a rotation.
-        .filter(|e| e.kind == kind::SWAP && e.account_from.is_some() && e.ts >= day_ago)
+        .filter(|e| e.account_from.is_some())
         .count();
 
     let forecast = match active_id {
@@ -512,5 +512,45 @@ mod tests {
             got,
             vec![(since, kind::SWAP.into()), (since + 20, kind::SWAP.into())]
         );
+    }
+
+    #[test]
+    fn swaps_24h_is_not_pushed_out_by_other_events() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new(root.path().join("data"), root.path().join("profile"));
+        let store = Store::open_in_memory().unwrap();
+        let a = store
+            .insert_account("a", &AccountIdentity::default(), AccountState::Active)
+            .unwrap();
+        let b = store
+            .insert_account("b", &AccountIdentity::default(), AccountState::Parked)
+            .unwrap();
+        let now = 1_800_000_000_000;
+        let day = 86_400_000;
+        store
+            .immediate(|s| {
+                // One rotation within 24h, one first activation (excluded), and one older swap.
+                for (ts, from, to) in [
+                    (now - 2 * day, Some(a), Some(b)),
+                    (now - 3_600_000, None, Some(a)),
+                    (now - 3_600_000, Some(a), Some(b)),
+                ] {
+                    s.conn().execute(
+                        "INSERT INTO events (ts, kind, account_from, account_to) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![ts, kind::SWAP, from, to],
+                    )?;
+                }
+                // More than 500 newer non-swap events push the swaps out of `store.events(500)`.
+                for i in 0..550 {
+                    s.conn().execute(
+                        "INSERT INTO events (ts, kind) VALUES (?1, ?2)",
+                        rusqlite::params![now - 1_000 + i, kind::SYNC],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let snap = snapshot_at(&store, &paths, now).unwrap();
+        assert_eq!(snap.pool.swaps_24h, 1);
     }
 }
