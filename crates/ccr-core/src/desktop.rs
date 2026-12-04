@@ -135,6 +135,7 @@ pub fn adopt_app_transcript(
 }
 
 /// Whether the two profiles are one folder.
+#[cfg(unix)]
 fn same_profile(a: &Path, b: &Path) -> bool {
     match (dunce::canonicalize(a), dunce::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
@@ -190,6 +191,8 @@ const ENTRYPOINT_HEAD: u64 = 16 * 1024 * 1024;
 /// and nothing already at a link's place is touched. Errors leave a transcript for the next
 /// sweep.
 pub fn link_app_transcripts(rotate_profile: &Path, app_profile: &Path) -> Vec<PathBuf> {
+    // Only the Unix sweep adds to it.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut linked = Vec::new();
     #[cfg(unix)]
     {
