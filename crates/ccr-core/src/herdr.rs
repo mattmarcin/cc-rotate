@@ -202,7 +202,7 @@ pub fn session_start_hook_installed(settings: &Value) -> bool {
         .filter_map(|group| group.get("hooks").and_then(Value::as_array))
         .flatten()
         .filter_map(|hook| hook.get("command").and_then(Value::as_str))
-        .any(|c| c.contains("cc-rotate-ctl") && c.contains(SESSION_START_HOOK_ARGS))
+        .any(|c| crate::setup::command_runs_ctl(c) && c.contains(SESSION_START_HOOK_ARGS))
 }
 
 /// How herdr was found on this machine.

@@ -10,7 +10,7 @@ use crate::doctor::TESTED_CLAUDE_VERSIONS;
 use crate::store::{AccountState, Store, kind};
 use crate::waiting;
 
-/// The Claude Code version the rotation profile's status line last reported.
+/// The newest Claude Code version the rotation profile's status line has reported.
 pub const META_CLAUDE_VERSION: &str = "claude_version_seen";
 /// When `scan` last ran from a status line tick.
 const META_SCAN_AT: &str = "health_scan_at";
@@ -117,19 +117,21 @@ fn sign_ins(store: &Store, now_ms: i64) -> Result<()> {
     Ok(())
 }
 
-/// The Claude Code version a status line reported. A version not seen before is recorded with
-/// an event, saying whether this release of cc-rotate was tested with it.
+/// The Claude Code version a status line reported. A version newer than the newest seen so far
+/// is recorded with an event, saying whether this release of cc-rotate was tested with it.
+/// Keeping only the newest avoids logging back and forth while two open sessions run different
+/// versions (for example after an update).
 pub fn note_claude_version(store: &Store, version: &str) -> Result<()> {
     let version = version.trim();
     if version.is_empty() || version.len() > 40 {
         return Ok(());
     }
-    if store.meta(META_CLAUDE_VERSION)?.as_deref() == Some(version) {
+    if !is_newer_version(version, store.meta(META_CLAUDE_VERSION)?.as_deref()) {
         return Ok(());
     }
     store.immediate(|s| {
         let previous = s.meta(META_CLAUDE_VERSION)?;
-        if previous.as_deref() == Some(version) {
+        if !is_newer_version(version, previous.as_deref()) {
             return Ok(());
         }
         s.set_meta(META_CLAUDE_VERSION, version)?;
@@ -146,6 +148,45 @@ pub fn note_claude_version(store: &Store, version: &str) -> Result<()> {
         )?;
         Ok(())
     })
+}
+
+/// Dot-separated numeric parts of a version string (ignoring a leading `v` or a suffix after
+/// `-`, `+` or whitespace).
+fn version_parts(v: &str) -> Option<Vec<u64>> {
+    let core = v.trim().trim_start_matches('v');
+    let core = core.split(['-', '+', ' ']).next()?;
+    if core.is_empty() {
+        return None;
+    }
+    core.split('.').map(|p| p.parse::<u64>().ok()).collect()
+}
+
+/// Whether `candidate` is strictly newer than `current` (always true when nothing was recorded
+/// yet). Numeric versions compare part by part and win over unparsable ones; two unparsable
+/// versions compare lexicographically so alternating sessions can never oscillate.
+fn is_newer_version(candidate: &str, current: Option<&str>) -> bool {
+    let Some(prev) = current else {
+        return true;
+    };
+    if candidate == prev {
+        return false;
+    }
+    match (version_parts(candidate), version_parts(prev)) {
+        (Some(a), Some(b)) => {
+            let len = a.len().max(b.len());
+            for i in 0..len {
+                let x = a.get(i).copied().unwrap_or(0);
+                let y = b.get(i).copied().unwrap_or(0);
+                if x != y {
+                    return x > y;
+                }
+            }
+            false
+        }
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => candidate > prev,
+    }
 }
 
 pub fn is_tested(version: &str) -> bool {
@@ -277,8 +318,60 @@ mod tests {
         assert_eq!(newer["previous"], tested);
         assert_eq!(newer["tested"], false);
         assert_eq!(seen[1].detail.as_ref().unwrap()["tested"], true);
+        // An older version or blank input does not log or downgrade the recorded newest version.
+        note_claude_version(&store, tested).unwrap();
         note_claude_version(&store, "").unwrap();
         assert_eq!(events(&store, kind::CLAUDE_VERSION).len(), 2);
+        assert_eq!(
+            store.meta(META_CLAUDE_VERSION).unwrap().as_deref(),
+            Some("9.9.999")
+        );
+    }
+
+    #[test]
+    fn alternating_versions_keep_the_newest_without_spam() {
+        let store = Store::open_in_memory().unwrap();
+        for v in ["2.1.331", "2.1.332", "2.1.331", "2.1.332", "2.1.331"] {
+            note_claude_version(&store, v).unwrap();
+        }
+        let seen = events(&store, kind::CLAUDE_VERSION);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].detail.as_ref().unwrap()["version"], "2.1.332");
+        assert_eq!(seen[1].detail.as_ref().unwrap()["version"], "2.1.331");
+        assert_eq!(
+            store.meta(META_CLAUDE_VERSION).unwrap().as_deref(),
+            Some("2.1.332")
+        );
+
+        // Numeric comparison: 2.1.10 is newer than 2.1.9.
+        let store = Store::open_in_memory().unwrap();
+        note_claude_version(&store, "2.1.9").unwrap();
+        note_claude_version(&store, "2.1.10").unwrap();
+        note_claude_version(&store, "2.1.9").unwrap();
+        assert_eq!(events(&store, kind::CLAUDE_VERSION).len(), 2);
+        assert_eq!(
+            store.meta(META_CLAUDE_VERSION).unwrap().as_deref(),
+            Some("2.1.10")
+        );
+
+        // Unparsable versions: a numeric version wins over one, and two unparsable ones do not
+        // oscillate.
+        let store = Store::open_in_memory().unwrap();
+        note_claude_version(&store, "alpha").unwrap();
+        note_claude_version(&store, "beta").unwrap();
+        note_claude_version(&store, "alpha").unwrap();
+        assert_eq!(events(&store, kind::CLAUDE_VERSION).len(), 2);
+        assert_eq!(
+            store.meta(META_CLAUDE_VERSION).unwrap().as_deref(),
+            Some("beta")
+        );
+        note_claude_version(&store, "2.1.1").unwrap();
+        note_claude_version(&store, "zzz").unwrap();
+        assert_eq!(events(&store, kind::CLAUDE_VERSION).len(), 3);
+        assert_eq!(
+            store.meta(META_CLAUDE_VERSION).unwrap().as_deref(),
+            Some("2.1.1")
+        );
     }
 
     #[test]

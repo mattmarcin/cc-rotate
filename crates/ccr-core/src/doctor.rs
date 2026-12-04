@@ -766,10 +766,11 @@ fn profile_settings_check(paths: &Paths) -> Check {
         .pointer("/statusLine/command")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let status_ok = command.contains("cc-rotate-ctl") && command.contains("statusline");
+    let status_ok = crate::setup::command_runs_ctl(command) && command.contains("statusline");
     let hook_ok = settings
         .pointer("/hooks/StopFailure")
-        .is_some_and(|h| h.to_string().contains("cc-rotate-ctl"));
+        .and_then(Value::as_array)
+        .is_some_and(|groups| groups.iter().any(crate::setup::hook_group_runs_ctl));
     let hook_current = crate::setup::stop_failure_hook_current(&settings);
     // Older setups quoted the path, which PowerShell cannot run, so no usage was ever recorded.
     if status_ok && command.trim_start().starts_with('"') {
@@ -1582,5 +1583,51 @@ mod tests {
         let c = herdr_check(&paths, Err(refused));
         assert_eq!(c.status, Status::Warn);
         assert!(c.detail.contains("can't confirm"), "{}", c.detail);
+    }
+
+    /// Setup writes the 8.3 short form (`CC-ROT~1.EXE`) when the install folder has spaces:
+    /// doctor must recognize the status line and hooks written that way.
+    #[cfg(windows)]
+    #[test]
+    fn profile_and_herdr_checks_recognize_short_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("Matt Marcin").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ctl = bin.join("cc-rotate-ctl.exe");
+        std::fs::write(&ctl, "").unwrap();
+        let Some(short) = crate::setup::short_path(&ctl) else {
+            // This volume keeps no short names.
+            return;
+        };
+        let short_cmd = crate::paths::forward_slashes(&short);
+        assert!(!short_cmd.contains("cc-rotate-ctl"), "{short_cmd}");
+
+        let paths = Paths::new(root.path().join("data"), root.path().join("profile"));
+        std::fs::create_dir_all(&paths.profile_dir).unwrap();
+        std::fs::write(
+            paths.settings_file(),
+            serde_json::json!({
+                "statusLine": {"type": "command", "command": format!("{short_cmd} statusline")},
+                "hooks": {
+                    "StopFailure": [{"hooks": [{
+                        "type": "command",
+                        "command": format!("{short_cmd} hook stop-failure"),
+                        "asyncRewake": true
+                    }]}],
+                    "SessionStart": [{"hooks": [{
+                        "type": "command",
+                        "command": format!("{short_cmd} hook session-start")
+                    }]}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let profile = profile_settings_check(&paths);
+        assert_eq!(profile.status, Status::Ok, "{}", profile.detail);
+        let missing_bin = herdr::Detected::Installed(root.path().join("no-such-herdr"));
+        let herdr = herdr_check(&paths, Ok(missing_bin));
+        assert_eq!(herdr.status, Status::Ok, "{}", herdr.detail);
     }
 }

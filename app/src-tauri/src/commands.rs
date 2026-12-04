@@ -151,13 +151,7 @@ pub async fn remove_account(id: i64) -> CmdResult<()> {
 
 #[tauri::command]
 pub async fn rename_account(id: i64, label: String) -> CmdResult<()> {
-    blocking(move |s, _| {
-        if s.account_by_label(&label)?.is_some_and(|a| a.id != id) {
-            anyhow::bail!("Another account is already named {label}.");
-        }
-        s.rename_account(id, &label)
-    })
-    .await
+    blocking(move |s, _| s.rename_account(id, &label)).await
 }
 
 /// The order accounts are used in: `ids` first, in that order, then any others.

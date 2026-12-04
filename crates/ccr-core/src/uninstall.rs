@@ -730,8 +730,8 @@ fn status_command(settings: &Map<String, Value>) -> Option<&str> {
 /// The arguments of a command that only runs `cc-rotate-ctl` (setup may write its path in the
 /// Windows 8.3 form), without the global `--profile <dir>`; `None` for anything else.
 fn ctl_args(command: &str) -> Option<Vec<String>> {
-    let mut words = shell_words(command)?.into_iter();
-    if !is_ctl(&words.next()?) {
+    let mut words = setup::shell_words(command)?.into_iter();
+    if !setup::is_ctl_program(&words.next()?) {
         return None;
     }
     let mut args = Vec::new();
@@ -743,67 +743,6 @@ fn ctl_args(command: &str) -> Option<Vec<String>> {
         }
     }
     Some(args)
-}
-
-/// Whether `program` names `cc-rotate-ctl`.
-fn is_ctl(program: &str) -> bool {
-    let named = |path: &Path| {
-        path.file_stem().is_some_and(|s| {
-            let s = s.to_string_lossy();
-            if cfg!(windows) {
-                s.eq_ignore_ascii_case("cc-rotate-ctl")
-            } else {
-                s == "cc-rotate-ctl"
-            }
-        })
-    };
-    let path = Path::new(program);
-    // A short name (`CC-ROT~1.EXE`) says what it is once resolved.
-    named(path) || (cfg!(windows) && dunce::canonicalize(path).is_ok_and(|p| named(&p)))
-}
-
-/// The words of a simple command: separated by whitespace, with single quotes taken literally and
-/// double quotes allowing `\"` and `\\`. `None` when it is more than one simple command (pipes,
-/// `;`, `&&`, redirections, substitutions) or a quote is not closed.
-fn shell_words(command: &str) -> Option<Vec<String>> {
-    let mut words = Vec::new();
-    let mut word: Option<String> = None;
-    let mut chars = command.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            c if c.is_whitespace() => words.extend(word.take()),
-            '\'' => {
-                let w = word.get_or_insert_with(String::new);
-                loop {
-                    match chars.next()? {
-                        '\'' => break,
-                        c => w.push(c),
-                    }
-                }
-            }
-            '"' => {
-                let w = word.get_or_insert_with(String::new);
-                loop {
-                    match chars.next()? {
-                        '"' => break,
-                        '\\' => match chars.next()? {
-                            n @ ('"' | '\\') => w.push(n),
-                            n => {
-                                w.push('\\');
-                                w.push(n);
-                            }
-                        },
-                        '$' | '`' => return None,
-                        c => w.push(c),
-                    }
-                }
-            }
-            '|' | '&' | ';' | '<' | '>' | '(' | ')' | '$' | '`' => return None,
-            c => word.get_or_insert_with(String::new).push(c),
-        }
-    }
-    words.extend(word);
-    Some(words)
 }
 
 /// The settings files of other profiles whose status line runs cc-rotate in observe mode.
@@ -839,7 +778,7 @@ fn observe_modes(paths: &Paths) -> Result<Vec<ObserveMode>> {
 /// command that is exactly `cc-rotate-ctl [--profile <dir>] statusline --observe [--then <one
 /// word>]` is taken apart; anything else that mentions observe mode is left for the user.
 pub fn restore_for(command: &str) -> Option<Restore> {
-    let mentions = command.contains("cc-rotate-ctl")
+    let mentions = setup::command_runs_ctl(command)
         && command.contains("statusline")
         && command.contains("--observe");
     let Some(args) = ctl_args(command) else {
