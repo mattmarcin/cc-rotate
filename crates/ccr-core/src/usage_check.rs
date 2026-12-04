@@ -27,8 +27,10 @@
 //!   be read), the account is held back from swaps until a check settles it, and that check
 //!   makes Claude Code renew: the login either works (and is stored) or is rejected.
 //!
-//! The account in use is only read to confirm a threshold swap (`confirm_active`), with a copy
-//! of the profile's login whose refresh token is removed, so Claude Code cannot renew it.
+//! The account in use is only read by `confirm_active`: to confirm a threshold swap, and now and
+//! then when the status line asks (spec section 20.4: readings it could not attribute, paid extra
+//! usage, a window limited to one model family). It uses a copy of the profile's login whose
+//! refresh token is removed, so Claude Code cannot renew it.
 //!
 //! The usage endpoint limits how often each login may ask: it answers 429 with a `retry-after` of
 //! up to an hour. Claude Code logs that wait in its debug log, and automatic checks of the
@@ -276,6 +278,13 @@ pub fn blocked(store: &Store) -> Result<Option<String>> {
     store.meta(META_BLOCKED)
 }
 
+/// How long `security` is asked whether the macOS Keychain is usable (a locked Keychain in a
+/// desktop session shows a dialog and waits).
+const KEYCHAIN_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Why a check or warm-up does not run while this session can't use the macOS Keychain.
+const KEYCHAIN_UNUSABLE: &str = "this session can't use the macOS Keychain, so Claude Code couldn't save a renewed login (run from the Mac's desktop session, or unlock it with `security unlock-keychain`)";
+
 /// Whether a login that changed in the profile is identified with Claude Code before it is
 /// stored (`swap::identify_changed_login`): a routine run of Claude Code like a check, so only
 /// while checks are on and possible, and while the profile's login can be read in full (on
@@ -285,6 +294,17 @@ pub fn identifies_logins(store: &Store, paths: &Paths) -> Result<bool> {
     Ok(store.settings()?.usage_checks
         && checks_possible(store, paths)?.is_none()
         && paths.credentials().complete().unwrap_or(false))
+}
+
+/// Whether this session can use the macOS Keychain (`Credentials::keychain_locked`). Always true
+/// off macOS. Asked only right before Claude Code would run with a stored login, not where
+/// checks are merely listed, since it runs `security`. Fail-safe on timeout or error: if it
+/// cannot be confirmed, the run is refused rather than risk retiring a stored refresh token.
+fn keychain_usable(paths: &Paths) -> bool {
+    !paths
+        .credentials()
+        .keychain_locked(KEYCHAIN_CHECK_TIMEOUT)
+        .unwrap_or(true)
 }
 
 /// Whether nothing at all keeps automatic checks from running.
@@ -522,6 +542,27 @@ fn warm_up_with(
     prompt: &dyn Fn(&Path) -> Result<Run>,
     run: &dyn Fn(&Path) -> Result<Run>,
 ) -> Result<WarmOutcome> {
+    warm_up_with_keychain(store, paths, account_id, trigger, prompt, run, &|| {
+        keychain_usable(paths)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn warm_up_with_keychain(
+    store: &Store,
+    paths: &Paths,
+    account_id: i64,
+    trigger: Trigger,
+    prompt: &dyn Fn(&Path) -> Result<Run>,
+    run: &dyn Fn(&Path) -> Result<Run>,
+    keychain_ok: &dyn Fn() -> bool,
+) -> Result<WarmOutcome> {
+    // Before the job, so a refusal is not counted as a try of the account.
+    if checks_possible(store, paths)?.is_none() && !keychain_ok() {
+        return Ok(WarmOutcome::Skipped {
+            why: KEYCHAIN_UNUSABLE.into(),
+        });
+    }
     let mut verdict = None;
     let check = job(
         store,
@@ -531,6 +572,8 @@ fn warm_up_with(
         Some(prompt),
         run,
         &mut verdict,
+        // Asked just above.
+        &|| true,
     );
     if verdict.is_none() {
         // Nothing was sent (the account was busy, its login unreadable, a swap unfinished...):
@@ -577,12 +620,35 @@ fn check_with(
     trigger: Trigger,
     run: &dyn Fn(&Path) -> Result<Run>,
 ) -> Result<CheckOutcome> {
-    job(store, paths, account_id, trigger, None, run, &mut None)
+    check_with_keychain(store, paths, account_id, trigger, run, &|| {
+        keychain_usable(paths)
+    })
+}
+
+fn check_with_keychain(
+    store: &Store,
+    paths: &Paths,
+    account_id: i64,
+    trigger: Trigger,
+    run: &dyn Fn(&Path) -> Result<Run>,
+    keychain_ok: &dyn Fn() -> bool,
+) -> Result<CheckOutcome> {
+    job(
+        store,
+        paths,
+        account_id,
+        trigger,
+        None,
+        run,
+        &mut None,
+        keychain_ok,
+    )
 }
 
 /// A check, after a warm-up's prompt when `prompt` is given (its verdict goes to
 /// `verdict_out`): both run under the account's lock in one scratch profile, so a renewal by
 /// either is handled as a check's is.
+#[allow(clippy::too_many_arguments)]
 fn job(
     store: &Store,
     paths: &Paths,
@@ -591,6 +657,7 @@ fn job(
     prompt: Option<Runner>,
     run: Runner,
     verdict_out: &mut Option<Prompted>,
+    keychain_ok: &dyn Fn() -> bool,
 ) -> Result<CheckOutcome> {
     let skipped = |why: &str| {
         Ok(CheckOutcome::Skipped {
@@ -603,6 +670,9 @@ fn job(
     }
     if let Some(why) = checks_possible(store, paths)? {
         return skipped(&why);
+    }
+    if !keychain_ok() {
+        return skipped(KEYCHAIN_UNUSABLE);
     }
     let mut st = state(store, account_id)?;
     let now = time::now_ms();
@@ -1311,14 +1381,19 @@ fn confirm_with(
         return Ok(CheckOutcome::Failed { why });
     }
     let Some(report) = report else {
-        return Ok(match rate_limited(&debug_log) {
-            Some(wait) => CheckOutcome::RateLimited {
-                until: time::now_ms() + wait,
-            },
-            None => CheckOutcome::Failed {
+        let Some(wait) = rate_limited(&debug_log) else {
+            return Ok(CheckOutcome::Failed {
                 why: failure(&ran, &debug_log),
-            },
-        });
+            });
+        };
+        // The usage endpoint's wait holds for the account's next checks too (R17).
+        let until = time::now_ms() + wait;
+        store.immediate(|s| {
+            let mut st = state(s, active.id)?;
+            st.not_before = st.not_before.max(Some(until));
+            save_state(s, active.id, &st)
+        })?;
+        return Ok(CheckOutcome::RateLimited { until });
     };
     if active.account_uuid.is_none() || report.account_uuid != active.account_uuid {
         return Ok(CheckOutcome::Failed {
@@ -1326,6 +1401,15 @@ fn confirm_with(
         });
     }
     let now = time::now_ms();
+    // The endpoint answered, so a wait it asked for is over. The back-off after a failed check
+    // of the stored login (it has a `problem`) stays.
+    store.immediate(|s| {
+        let mut st = state(s, active.id)?;
+        if st.problem.is_none() && st.not_before.take().is_some() {
+            save_state(s, active.id, &st)?;
+        }
+        Ok(())
+    })?;
     if let Some(extra) = &report.extra_usage {
         store.set_extra_usage(active.id, extra, report.fetched_at_ms)?;
     }
@@ -2082,6 +2166,36 @@ mod tests {
         // Turning checks on again lifts it.
         e.store.set_setting("usage_checks", Some("true")).unwrap();
         assert!(blocked(&e.store).unwrap().is_none());
+    }
+
+    /// A refusal while reading the account in use is remembered like any other, so the status
+    /// line does not ask again before the wait ends.
+    #[test]
+    fn a_refusal_of_the_account_in_use_is_remembered() {
+        let e = env();
+        let a = account(&e, "a", "ua", AccountState::Active);
+        credfile::write_oauth(&e.paths.credentials_file(), &oauth("a-live")).unwrap();
+        let run = fake(Fake {
+            debug_log: "[DEBUG] fetchUtilization: 429 remembered for this bearer; not asking again for 1454s\n[ERROR] Failed to load usage data: Request failed with status code 429\n".into(),
+            ..Default::default()
+        });
+        let before = time::now_ms();
+        let out = confirm_with(&e.store, &e.paths, &run).unwrap();
+        let CheckOutcome::RateLimited { until } = out else {
+            panic!("{out:?}")
+        };
+        assert!((until - before - 1_454_000).abs() < 5_000);
+        assert_eq!(state(&e.store, a).unwrap().not_before, Some(until));
+
+        // A reading that goes through ends the wait.
+        let run = fake(Fake {
+            stamp: Some("ua".into()),
+            pct: 40.0,
+            ..Default::default()
+        });
+        let out = confirm_with(&e.store, &e.paths, &run).unwrap();
+        assert!(matches!(out, CheckOutcome::Read { .. }), "{out:?}");
+        assert_eq!(state(&e.store, a).unwrap().not_before, None);
     }
 
     #[test]
@@ -3110,6 +3224,45 @@ mod tests {
                 }]
             }),
             "5-hour 100%"
+        );
+    }
+
+    #[test]
+    fn checks_and_warm_ups_refuse_when_keychain_is_unusable() {
+        let e = env();
+        let a = account(&e, "a", "ua", AccountState::Parked);
+        e.store.set_keep_running(a, true).unwrap();
+        // Listing checks does not ask the Keychain; running one does.
+        assert_eq!(checks_possible(&e.store, &e.paths).unwrap(), None);
+
+        let never = |_: &Path| -> Result<Run> { panic!("Claude Code must not run") };
+        for trigger in [Trigger::Manual, Trigger::Background, Trigger::BeforeSwap] {
+            let out =
+                check_with_keychain(&e.store, &e.paths, a, trigger, &never, &|| false).unwrap();
+            assert!(
+                matches!(&out, CheckOutcome::Skipped { why } if why.contains("macOS Keychain")),
+                "{out:?}"
+            );
+        }
+        assert_eq!(
+            state(&e.store, a).unwrap(),
+            CheckState::default(),
+            "refusing due to locked Keychain must not mark the account with a problem"
+        );
+
+        for trigger in [Trigger::Manual, Trigger::WarmUp] {
+            let out =
+                warm_up_with_keychain(&e.store, &e.paths, a, trigger, &never, &never, &|| false)
+                    .unwrap();
+            assert!(
+                matches!(&out, WarmOutcome::Skipped { why } if why.contains("macOS Keychain")),
+                "{out:?}"
+            );
+        }
+        assert_eq!(
+            state(&e.store, a).unwrap(),
+            CheckState::default(),
+            "refusing a warm-up due to locked Keychain must not mark the account"
         );
     }
 }

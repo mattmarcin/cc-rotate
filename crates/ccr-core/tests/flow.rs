@@ -425,6 +425,155 @@ fn swap_waits_for_claude_credentials_write_lock() {
     assert!(!env.paths.storage_lock().exists(), "lock released");
 }
 
+/// Waiting on Claude Code's profile locks must not leave stale timestamps in META_LAST_SWAP_AT
+/// or META_ACTIVE_SINCE.
+#[test]
+fn swap_timestamps_reflect_commit_time_after_lock_wait() {
+    let env = Env::new();
+    let (store, a, b, _) = pool(&env);
+    let holder = DirLock::acquire(
+        &env.paths.refresh_lock(),
+        LockOptions::claude(Duration::ZERO),
+    )
+    .unwrap();
+    let target_lock = env.paths.account_lock(b);
+    let refresher = std::thread::spawn(move || {
+        while !target_lock.exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let released_at = time::now_ms();
+        drop(holder);
+        released_at
+    });
+
+    let out = swap::run(&store, &env.paths, &manual(Some(b))).unwrap();
+    let released_at = refresher.join().unwrap();
+    assert_eq!(
+        out,
+        SwapOutcome::Swapped {
+            from: Some(a),
+            to: b
+        }
+    );
+    assert!(
+        store.meta_i64(swap::META_LAST_SWAP_AT).unwrap().unwrap() >= released_at,
+        "META_LAST_SWAP_AT must be fresh at commit"
+    );
+    assert!(
+        store.meta_i64(swap::META_ACTIVE_SINCE).unwrap().unwrap() >= released_at,
+        "META_ACTIVE_SINCE must be fresh at commit"
+    );
+}
+
+/// If a manual `/login` adopted by the status line makes another account active while a swap
+/// waits for locks, the swap must abort as Skipped without overwriting the old account's stored
+/// login or the profile's new login.
+#[test]
+fn swap_aborts_when_manual_login_changes_active_account_during_swap() {
+    let env = Env::new();
+    let (store, a, b, c) = pool(&env);
+    let config = env.paths.profile_config();
+    std::fs::write(
+        &config,
+        json!({"oauthAccount": {"accountUuid": "ua"}}).to_string(),
+    )
+    .unwrap();
+    statusline::tick(&store, &env.paths, &StatusInput::default(), time::now_ms()).unwrap();
+
+    let holder = DirLock::acquire(
+        &env.paths.refresh_lock(),
+        LockOptions::claude(Duration::ZERO),
+    )
+    .unwrap();
+    let paths = env.paths.clone();
+    let adopter = std::thread::spawn(move || {
+        // Wait until `swap::run` has read `active = a` and locked target `b`, so it is waiting
+        // on `refresh_lock` when `adopt_manual_login` switches the active account to `c`.
+        while !paths.account_lock(b).exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        credfile::write_oauth(&paths.credentials_file(), &oauth("c-manual")).unwrap();
+        std::fs::write(
+            paths.profile_config(),
+            json!({"oauthAccount": {"accountUuid": "uc"}}).to_string(),
+        )
+        .unwrap();
+        let s = Store::open(&paths.store_db()).unwrap();
+        statusline::tick(&s, &paths, &StatusInput::default(), time::now_ms()).unwrap();
+        drop(holder);
+    });
+
+    let out = swap::run(&store, &env.paths, &manual(Some(b))).unwrap();
+    adopter.join().unwrap();
+    assert!(
+        matches!(&out, SwapOutcome::Skipped { why } if why.contains("already changed")),
+        "{out:?}"
+    );
+    assert_eq!(store.active_account().unwrap().unwrap().id, c);
+    assert_eq!(
+        store.credential(a).unwrap().unwrap().oauth["refreshToken"],
+        "refresh-a1",
+        "stale active account's stored login must not be overwritten"
+    );
+    assert_eq!(
+        store.credential(c).unwrap().unwrap().oauth["refreshToken"],
+        "refresh-c-manual"
+    );
+    assert_eq!(refresh_of(&env.file_doc()), "refresh-c-manual");
+    assert!(swap::pending_swap(&store).unwrap().is_none());
+}
+
+/// When one ready account was passed over as busy and the next pick turns out used up under its
+/// lock, the swap skips instead of declaring the pool exhausted.
+#[test]
+fn passed_over_ready_account_after_target_lock_skips_instead_of_exhausting() {
+    let env = Env::new();
+    let (store, a, b, c) = pool(&env);
+    store.set_setting("strict_order", Some("true")).unwrap();
+    store.set_order(&[b, c, a]).unwrap();
+
+    // A live scratch profile for `b` makes `usage_check::recover(b)` report Busy immediately,
+    // so `b` is passed over while still ready.
+    let scratch_b = env
+        .paths
+        .staging_root()
+        .join(format!("check-{b}-{}-live", time::now_ms()));
+    std::fs::create_dir_all(&scratch_b).unwrap();
+    let me = std::process::id();
+    let started = ccr_core::process::start_time(me).unwrap_or_default();
+    std::fs::write(scratch_b.join("claude.pid"), format!("{me} {started}")).unwrap();
+
+    // Hold `c`'s account lock so `swap::run` picks `c`, waits for its lock, and then sees `c`
+    // over its limit once the lock is released.
+    let c_lock = DirLock::acquire(
+        &env.paths.account_lock(c),
+        LockOptions::claude(Duration::ZERO),
+    )
+    .unwrap();
+    let paths = env.paths.clone();
+    let finisher = std::thread::spawn(move || {
+        while !paths.swap_lock().exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let s = Store::open(&paths.store_db()).unwrap();
+        s.record_sample(&sample(c, 100.0, 10.0)).unwrap();
+        drop(c_lock);
+    });
+
+    let out = swap::run(&store, &env.paths, &manual(None)).unwrap();
+    finisher.join().unwrap();
+    assert_eq!(
+        out,
+        SwapOutcome::Skipped {
+            why: "the accounts that could take over are being checked".into()
+        }
+    );
+    assert!(store.last_event_of(kind::POOL_EXHAUSTED).unwrap().is_none());
+}
+
 #[test]
 fn tick_records_usage_and_requests_swap_at_threshold() {
     let env = Env::new();
@@ -508,6 +657,96 @@ fn dead_login_triggers_swap_and_marks_needs_login() {
         "dead tokens are never stored"
     );
     assert_ne!(store.active_account().unwrap().unwrap().id, a);
+}
+
+/// A dead login with an exhausted pool leaves the account active (so automatic retries can swap
+/// once another account resets), throttles retries, and does not spam pool_exhausted events.
+#[test]
+fn dead_login_with_exhausted_pool_keeps_account_active_and_resumes_on_reset() {
+    let env = Env::new();
+    let (store, a, b, c) = pool(&env);
+    let now = time::now_ms();
+    store.record_sample(&sample(b, 100.0, 10.0)).unwrap();
+    store.record_sample(&sample(c, 100.0, 10.0)).unwrap();
+    statusline::tick(&store, &env.paths, &StatusInput::default(), now).unwrap();
+    credfile::write_oauth(
+        &env.cred_file(),
+        &json!({"accessToken": "", "refreshToken": "", "expiresAt": 0}),
+    )
+    .unwrap();
+
+    let r = statusline::tick(&store, &env.paths, &StatusInput::default(), now + 100).unwrap();
+    let req = r.swap.expect("dead login requests a swap");
+    assert_eq!(req.reason, Reason::DeadLogin);
+    assert_eq!(
+        swap::run(&store, &env.paths, &req).unwrap(),
+        SwapOutcome::PoolExhausted
+    );
+    assert_eq!(
+        store.account(a).unwrap().unwrap().state,
+        AccountState::Active,
+        "account stays active while no other account can take over"
+    );
+    let count_kind = |k: &str| {
+        store
+            .events(100)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == k)
+            .count()
+    };
+    assert_eq!(count_kind(kind::DEAD_LOGIN), 1);
+    assert_eq!(count_kind(kind::POOL_EXHAUSTED), 1);
+
+    // Retries are spaced out by REQUEST_INTERVAL_MS so background syncs do not loop.
+    assert!(
+        statusline::sync_at(&store, &env.paths, now + 5_000)
+            .unwrap()
+            .is_none()
+    );
+    // After the interval, sync retries once; while still exhausted it must not spam events.
+    let retry = statusline::sync_at(&store, &env.paths, now + 31_000)
+        .unwrap()
+        .expect("retries dead login after request interval");
+    assert_eq!(retry.reason, Reason::DeadLogin);
+    assert_eq!(
+        swap::run(&store, &env.paths, &retry).unwrap(),
+        SwapOutcome::PoolExhausted
+    );
+    assert_eq!(count_kind(kind::DEAD_LOGIN), 1);
+    assert_eq!(count_kind(kind::POOL_EXHAUSTED), 1);
+    assert_eq!(
+        store.account(a).unwrap().unwrap().state,
+        AccountState::Active
+    );
+
+    // Once another account has room again, the next retry swaps to it and marks `a` NeedsLogin.
+    store
+        .record_sample(&Sample {
+            ts: time::now_ms() + 100,
+            account_id: b,
+            profile: usage_check::SOURCE.into(),
+            session_id: None,
+            model: None,
+            windows: vec![window("five_hour", 0.0, time::now_s() + 5 * 3600)],
+        })
+        .unwrap();
+    let resume = statusline::sync_at(&store, &env.paths, now + 62_000)
+        .unwrap()
+        .expect("swaps once another account is ready");
+    assert_eq!(resume.reason, Reason::DeadLogin);
+    assert_eq!(
+        swap::run(&store, &env.paths, &resume).unwrap(),
+        SwapOutcome::Swapped {
+            from: Some(a),
+            to: b
+        }
+    );
+    assert_eq!(
+        store.account(a).unwrap().unwrap().state,
+        AccountState::NeedsLogin
+    );
+    assert_eq!(store.active_account().unwrap().unwrap().id, b);
 }
 
 #[test]
@@ -2172,6 +2411,26 @@ fn an_account_left_at_a_shown_limit_is_switched_back_to_once_it_resets() {
     );
 }
 
+/// A reading taken before the stop that showed an older limit whose reset had already passed by
+/// the stop does not explain the stop: the account may have stopped on a new window, so it must
+/// be held.
+#[test]
+fn a_stop_after_a_previously_shown_limit_reset_still_holds_the_account() {
+    let env = Env::new();
+    // `stopped_on_a` records the sample 60s before the stop; a reset 30s before the stop was in
+    // the future at the sample's time (so it was blocking then) but had already passed by the
+    // stop.
+    let (store, a, _) = stopped_on_a(&env, 100.0, -30);
+    assert!(
+        statusline::sync(&store, &env.paths).unwrap().is_none(),
+        "a must be held instead of switching right back"
+    );
+    let now_s = time::now_s();
+    let (pool, _) = swap::load_pool(&store, now_s).unwrap();
+    let held = pool.iter().find(|c| c.account.id == a).unwrap();
+    assert!(held.on_stop_hold(now_s), "{held:?}");
+}
+
 /// The hold on an account left at a stop ends after `LEFT_AT_STOP_HOLD_MS`, with no new reading.
 #[test]
 fn the_hold_on_an_account_left_at_a_stop_ends() {
@@ -2553,4 +2812,209 @@ fn keeping_a_window_running_is_opt_in() {
     assert!(store.account(a).unwrap().unwrap().keep_running);
     assert_eq!(usage_check::warm_ups_blocked(&store).unwrap(), None);
     assert!(store.set_keep_running(9_999, true).is_err());
+}
+
+/// A reading of the account itself (a usage check): the 5-hour and weekly windows on all models
+/// at `pcts`, and a weekly window limited to the Fable models at `fable`, when it has one.
+/// `resets` are the 5-hour and the weekly reset times.
+fn checked(
+    account: i64,
+    ts: i64,
+    pcts: (f64, f64),
+    fable: Option<f64>,
+    resets: (i64, i64),
+) -> Sample {
+    let mut windows = vec![
+        window("five_hour", pcts.0, resets.0),
+        window("seven_day", pcts.1, resets.1),
+    ];
+    windows.extend(fable.map(|pct| window("seven_day_fable", pct, resets.1)));
+    Sample {
+        ts,
+        account_id: account,
+        profile: usage_check::SOURCE.into(),
+        session_id: None,
+        model: None,
+        windows,
+    }
+}
+
+/// A status line reading as Claude Code sends it: the 5-hour and weekly windows on all models,
+/// and the session's model.
+fn model_input(model: &str, pcts: (f64, f64), resets: (i64, i64)) -> StatusInput {
+    let ((five, week), (five_resets, week_resets)) = (pcts, resets);
+    StatusInput::parse(&format!(
+        r#"{{"session_id":"s","model":{{"id":"{model}"}},"rate_limits":{{"five_hour":{{"used_percentage":{five},"resets_at":{five_resets}}},"seven_day":{{"used_percentage":{week},"resets_at":{week_resets}}}}}}}"#
+    ))
+}
+
+/// The status line reports no window limited to one model family, so the account in use would
+/// lose its Fable week ten minutes after its last usage check: nothing showed it and nothing
+/// swapped before it ran out. It stays, as the check read it, until the account's next own
+/// reading.
+#[test]
+fn the_account_in_use_keeps_its_windows_on_one_model_family() {
+    let env = Env::new();
+    let (store, a, _, _) = pool(&env);
+    let now = time::now_ms();
+    let start = now - 40 * 60_000;
+    let resets = (start / 1000 + 3 * 3600, now / 1000 + 3 * 86_400);
+    store
+        .record_sample(&checked(a, start, (10.0, 40.0), Some(78.0), resets))
+        .unwrap();
+    let fable = |store: &Store| {
+        let usage = store.current_usage(a).unwrap().unwrap();
+        usage.window("seven_day_fable").map(|w| w.pct)
+    };
+    let tick = |five: f64, week: f64, at: i64| {
+        let input = model_input("claude-fable-5-2", (five, week), resets);
+        statusline::tick(&store, &env.paths, &input, at).unwrap()
+    };
+
+    // Readings well over ten minutes after the check, and as far from one another.
+    tick(20.0, 41.0, start + 15 * 60_000);
+    tick(35.0, 43.0, start + 30 * 60_000);
+    assert_eq!(fable(&store), Some(78.0));
+    let usage = store.current_usage(a).unwrap().unwrap();
+    assert_eq!(usage.window("seven_day").unwrap().pct, 43.0);
+    // The reading itself is recorded as the status line gave it, so that a session repeating
+    // it is still told from one that is not (`store::same_windows`).
+    let recorded = store.last_sample(a).unwrap().unwrap();
+    let names: Vec<_> = recorded.windows.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(names, ["five_hour", "seven_day"]);
+    let (pool, _) = swap::load_pool(&store, now / 1000).unwrap();
+    let in_use = pool.iter().find(|c| c.account.id == a).unwrap();
+    assert!(
+        in_use
+            .windows
+            .iter()
+            .any(|w| w.name == "seven_day_fable" && w.applies),
+        "{:?}",
+        in_use.windows
+    );
+
+    // The account's next own reading settles it: a higher number, and then none at all.
+    store
+        .record_sample(&checked(
+            a,
+            start + 32 * 60_000,
+            (36.0, 43.0),
+            Some(91.0),
+            resets,
+        ))
+        .unwrap();
+    tick(38.0, 44.0, start + 33 * 60_000);
+    assert_eq!(fable(&store), Some(91.0));
+    store
+        .record_sample(&checked(a, start + 35 * 60_000, (38.0, 44.0), None, resets))
+        .unwrap();
+    tick(39.0, 44.0, start + 36 * 60_000);
+    assert_eq!(fable(&store), None, "the account's own reading has none");
+}
+
+/// A Fable week at its limit that only a usage check read still swaps the account in use away,
+/// like a limit the status line reports.
+#[test]
+fn a_limit_on_one_model_family_swaps_the_account_in_use_away() {
+    let env = Env::new();
+    let (store, a, _, _) = pool(&env);
+    let now = time::now_ms();
+    let start = now - 30 * 60_000;
+    let resets = (start / 1000 + 3 * 3600, now / 1000 + 3 * 86_400);
+    store
+        .record_sample(&checked(a, start, (10.0, 40.0), Some(100.0), resets))
+        .unwrap();
+    let input = |model: &str| model_input(model, (20.0, 41.0), resets);
+    // On another model family the limit does not apply.
+    let r = statusline::tick(&store, &env.paths, &input("claude-opus-5-5"), now - 60_000).unwrap();
+    assert!(r.swap.is_none(), "{r:?}");
+    let r = statusline::tick(&store, &env.paths, &input("claude-fable-5-2"), now).unwrap();
+    let req = r.swap.expect("a swap away from the used-up Fable week");
+    assert_eq!((req.from, req.reason), (Some(a), Reason::Weekly));
+}
+
+/// The account in use is read again now and then while one of its windows on one model family
+/// applies, since its sessions spend that window without the status line showing it.
+#[test]
+fn the_account_in_use_is_read_again_for_a_limit_the_status_line_does_not_report() {
+    let env = Env::new();
+    let (store, a, _, _) = pool(&env);
+    let now = time::now_ms();
+    let start = now - 90 * 60_000;
+    let resets = (start / 1000 + 3 * 3600, now / 1000 + 3 * 86_400);
+    let minute = 60_000;
+    // The swap that made the account active read it first.
+    store
+        .record_sample(&checked(a, start, (10.0, 40.0), Some(78.0), resets))
+        .unwrap();
+    store.set_meta(swap::META_ACTIVE_SINCE, start).unwrap();
+    let tick = |model: &str, five: f64, at: i64| {
+        let input = model_input(model, (five, 41.0), resets);
+        statusline::tick(&store, &env.paths, &input, at).unwrap()
+    };
+
+    // A limit on a model family no session uses needs no reading.
+    store.set_setting("usage_checks", Some("true")).unwrap();
+    assert!(!tick("claude-opus-5-5", 11.0, start + 11 * minute).confirm);
+    // The reading runs as a usage check, so not with those off.
+    store.set_setting("usage_checks", Some("false")).unwrap();
+    assert!(!tick("claude-fable-5-2", 12.0, start + 12 * minute).confirm);
+    store.set_setting("usage_checks", Some("true")).unwrap();
+    assert!(tick("claude-fable-5-2", 13.0, start + 13 * minute).confirm);
+    assert!(
+        !tick("claude-fable-5-2", 14.0, start + 14 * minute).confirm,
+        "asked once"
+    );
+    assert!(tick("claude-fable-5-2", 15.0, start + 24 * minute).confirm);
+    // A session that has had no response since repeats its numbers, and does not ask.
+    assert!(
+        !tick("claude-fable-5-2", 15.0, start + 36 * minute).confirm,
+        "idle"
+    );
+
+    // Not right after the account became active: the swap usually just read it.
+    store
+        .record_sample(&checked(
+            a,
+            start + 40 * minute,
+            (16.0, 41.0),
+            Some(80.0),
+            resets,
+        ))
+        .unwrap();
+    store
+        .set_meta(swap::META_ACTIVE_SINCE, start + 40 * minute)
+        .unwrap();
+    assert!(!tick("claude-fable-5-2", 17.0, start + 45 * minute).confirm);
+    assert!(tick("claude-fable-5-2", 18.0, start + 51 * minute).confirm);
+    // Nor within as long of a reading of the account that came another way.
+    store
+        .record_sample(&checked(
+            a,
+            start + 60 * minute,
+            (18.0, 41.0),
+            Some(81.0),
+            resets,
+        ))
+        .unwrap();
+    assert!(!tick("claude-fable-5-2", 19.0, start + 65 * minute).confirm);
+    // Nor while the usage endpoint asked to wait.
+    let refused = usage_check::CheckState {
+        not_before: Some(now + 3_600_000),
+        ..Default::default()
+    };
+    let key = format!("usage_check:{a}");
+    store
+        .set_meta(&key, serde_json::to_string(&refused).unwrap())
+        .unwrap();
+    assert_eq!(usage_check::state(&store, a).unwrap(), refused);
+    assert!(!tick("claude-fable-5-2", 20.0, start + 71 * minute).confirm);
+    usage_check::forget(&store, a).unwrap();
+    assert!(tick("claude-fable-5-2", 20.0, start + 71 * minute).confirm);
+
+    // An account without such a window is left to its status line.
+    store
+        .record_sample(&checked(a, start + 72 * minute, (20.0, 41.0), None, resets))
+        .unwrap();
+    assert!(!tick("claude-fable-5-2", 21.0, start + 85 * minute).confirm);
 }

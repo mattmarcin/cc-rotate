@@ -581,11 +581,13 @@ pub const LEFT_AT_STOP_HOLD_MS: i64 = 5 * 3600 * 1000;
 /// When the active account became active: a swap, or a login adopted from the profile.
 pub const META_ACTIVE_SINCE: &str = "active_since";
 
-/// When the last swap's write of the login returned (after its lock waits, which `active_since`
-/// precedes). The desktop wake waits for Claude Code's Keychain cache from here (spec 24.3).
+/// When the last swap's write of the login returned, after its lock waits. The desktop wake
+/// waits for Claude Code's Keychain cache from here (spec 24.3).
 pub const META_LOGIN_WRITTEN_AT: &str = "login_written_at";
 
-/// `META_LOGIN_WRITTEN_AT`, or `active_since` for a swap made before it was recorded.
+/// `META_LOGIN_WRITTEN_AT`, or `active_since` when that is later: for a swap made before the
+/// write time was recorded, and for the commit just after the write, where `active_since` is
+/// taken.
 pub fn login_written_at(store: &Store) -> Result<i64> {
     Ok(store
         .meta_i64(META_LOGIN_WRITTEN_AT)?
@@ -748,10 +750,10 @@ pub fn stop_hold_until(
         _ => store.current_usage_until(account_id, left)?,
     };
     if let Some(s) = &at_stop {
-        // As the session that sent it saw it: a window scoped to its model applied to it.
+        // At the stop: a limit whose reset already passed by `left` does not explain this stop.
         let own = s.model.clone().map(|m| vec![m]);
         let models = own.as_deref().unwrap_or(models);
-        let shown = scheduler::window_usage(Some(s), s.ts / 1000, thresholds, models)
+        let shown = scheduler::window_usage(Some(s), left / 1000, thresholds, models)
             .iter()
             .any(|w| w.blocking());
         if shown {
@@ -761,10 +763,12 @@ pub fn stop_hold_until(
     let news = match (latest, &at_stop) {
         (Some(l), _) if l.ts <= left => false,
         (Some(l), Some(s)) => {
-            let reset_since = s
-                .windows
-                .iter()
-                .any(|w| w.resets_at.is_some_and(|r| r * 1000 <= l.ts));
+            // Reset since the stop: not a window whose reset had passed by then, which the
+            // account's usage can still list (`Store::current_usage`).
+            let reset_since = s.windows.iter().any(|w| {
+                w.resets_at
+                    .is_some_and(|r| r * 1000 > s.ts && r * 1000 <= l.ts)
+            });
             reset_since || !same_numbers(l, s)
         }
         (Some(_), None) => true,
@@ -1238,7 +1242,18 @@ pub fn run(store: &Store, paths: &Paths, req: &SwapRequest) -> Result<SwapOutcom
         // used up, or its login rejected, or one in doubt.
         let now_s = time::now_s();
         let (mut pool, policy) = load_pool(store, now_s)?;
+        let some_ready = scheduler::pick(&pool, policy, active_id, now_s).is_some();
         pool.retain(|c| !passed_over.contains(&c.account.id));
+        if req.to.is_none()
+            && some_ready
+            && scheduler::pick(&pool, policy, active_id, now_s).is_none()
+        {
+            return skip(
+                store,
+                req,
+                "the accounts that could take over are being checked",
+            );
+        }
         match choose(store, req, &pool, policy, active.as_ref(), now_s)? {
             Choice::Target(settled) if settled.id == target.id => {
                 if req.to.is_some() && usage_check::state(store, target.id)?.held_back {
@@ -1347,17 +1362,28 @@ pub fn run(store: &Store, paths: &Paths, req: &SwapRequest) -> Result<SwapOutcom
             );
         }
     }
-    if let Some(account) = active.as_ref().filter(|_| !foreign) {
-        match &previous {
-            Some(oauth) if !credfile::is_dead(oauth) => {
-                store.save_credential(account.id, oauth, "swap_out")?
+    // Re-check under a write lock before saving the outgoing login: a `/login` adopted by the
+    // status line during the pre-swap checks or lock waits may have made another account active.
+    let active_changed = store.immediate(|s| {
+        if s.active_account()?.map(|a| a.id) != active_id {
+            return Ok(true);
+        }
+        if let Some(account) = active.as_ref().filter(|_| !foreign) {
+            match &previous {
+                Some(oauth) if !credfile::is_dead(oauth) => {
+                    s.save_credential(account.id, oauth, "swap_out")?
+                }
+                Some(_) => outgoing_state = AccountState::NeedsLogin,
+                None => {}
             }
-            Some(_) => outgoing_state = AccountState::NeedsLogin,
-            None => {}
+            if req.reason == Reason::DeadLogin {
+                outgoing_state = AccountState::NeedsLogin;
+            }
         }
-        if req.reason == Reason::DeadLogin {
-            outgoing_state = AccountState::NeedsLogin;
-        }
+        Ok(false)
+    })?;
+    if active_changed {
+        return skip(store, req, "the account in use already changed");
     }
 
     backup_daily(store, paths, now).context("backing up the profile's credentials")?;
@@ -1395,25 +1421,32 @@ pub fn run(store: &Store, paths: &Paths, req: &SwapRequest) -> Result<SwapOutcom
         .find(|c| c.account.id == target.id)
         .and_then(|c| policy.expiring(c))
         .map(|e| e.resets_at);
+    let mut active_changed = false;
     let committed = store.immediate(|s| {
+        if s.active_account()?.map(|a| a.id) != active_id {
+            active_changed = true;
+            return Ok(());
+        }
+        // Fresh at commit: the swap may have waited on Claude Code's locks since `now`.
+        let committed_at = time::now_ms();
         if let Some(account) = &active {
             s.set_state(account.id, outgoing_state)?;
             if req.reason == Reason::StopFailure {
                 // At the commit: a reading of the account taken while it was still in use,
                 // during the swap's lock waits, is older and so not news (`stop_hold_until`).
-                s.set_meta(&left_at_stop_key(account.id), time::now_ms())?;
+                s.set_meta(&left_at_stop_key(account.id), committed_at)?;
             }
         }
         s.set_state(target.id, AccountState::Active)?;
         if let Some(reset) = promoted_until {
             s.set_meta(&crate::budget::promoted_key(target.id), reset)?;
         }
-        s.set_meta(META_LAST_SWAP_AT, now)?;
+        s.set_meta(META_LAST_SWAP_AT, committed_at)?;
         s.set_meta(META_PROFILE_FOREIGN, "0")?;
-        s.set_meta(META_ACTIVE_SINCE, now)?;
+        s.set_meta(META_ACTIVE_SINCE, committed_at)?;
         s.set_meta(META_LOGIN_WRITTEN_AT, written_at)?;
         let mut resets: Vec<i64> = match previous_swap {
-            Some(last) if now - last <= STALE_SAMPLE_GUARD_MS => left_resets(s)?,
+            Some(last) if committed_at - last <= STALE_SAMPLE_GUARD_MS => left_resets(s)?,
             _ => Vec::new(),
         };
         resets.extend(
@@ -1482,6 +1515,16 @@ pub fn run(store: &Store, paths: &Paths, req: &SwapRequest) -> Result<SwapOutcom
         } else {
             "couldn't record the swap"
         }));
+    }
+
+    if active_changed {
+        if restore_outgoing(&creds, previous.as_ref(), &target_login.refresh_fp) {
+            let _ = store.delete_meta(META_SWAP_PENDING);
+        }
+        drop(storage_lock);
+        drop(legacy_lock);
+        drop(refresh_lock);
+        return skip(store, req, "the account in use already changed");
     }
 
     drop(storage_lock);
@@ -1641,15 +1684,10 @@ fn pool_exhausted(
     active: Option<&Account>,
     now: i64,
 ) -> Result<SwapOutcome> {
-    if req.reason == Reason::DeadLogin
-        && let Some(account) = active
-    {
-        store.set_state(account.id, AccountState::NeedsLogin)?;
-    }
     let recent = store
         .last_event_of(kind::POOL_EXHAUSTED)?
         .is_some_and(|e| now - e.ts < POOL_EXHAUSTED_LOG_INTERVAL_MS);
-    if !recent || !req.reason.respects_cooldown() {
+    if !recent || (!req.reason.respects_cooldown() && req.reason != Reason::DeadLogin) {
         store.log_event(
             kind::POOL_EXHAUSTED,
             active.map(|a| a.id),
