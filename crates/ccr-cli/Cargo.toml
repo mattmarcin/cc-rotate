@@ -15,6 +15,11 @@ path = "src/main.rs"
 name = "cc-rotate"
 path = "src/launcher.rs"
 
+# Windows: what the local proxy's scheduled task runs, so no console window opens at logon.
+[[bin]]
+name = "cc-rotate-relay"
+path = "src/relay_task.rs"
+
 [features]
 # `relay run` reads CC_ROTATE_RELAY_TEST_UPSTREAM to send requests to a local server. For tests only.
 relay-test-upstream = ["ccr-relay/test-upstream"]

@@ -49,11 +49,12 @@ pub fn run(profile: Option<PathBuf>, command: Vec<OsString>) -> ExitCode {
                 if let (false, Some(cfg)) = (plan.set.is_empty(), &cfg) {
                     relay::ensure_running("desktop-launch", cfg);
                 }
-                if cfg!(unix) && plan.config_dir.as_deref() == Some(rotate.as_path()) {
+                if plan.config_dir.as_deref() == Some(rotate.as_path()) {
                     // A new session has no transcript yet: it appears with the first message,
-                    // so the helper waits for it while this process (Claude Code, once
-                    // exec'd) runs. A resumed one may get a new id, and with it a new
-                    // transcript, the same way.
+                    // so the helper waits for it while this process runs (Claude Code, once
+                    // exec'd on Unix; on Windows this launcher, which waits for Claude Code).
+                    // A resumed one may get a new id, and with it a new transcript, the same
+                    // way.
                     let watch = Some(std::process::id());
                     if let Err(e) = process::spawn_link_transcripts(&rotate, &app, watch) {
                         process::log_error("desktop-launch", &e);

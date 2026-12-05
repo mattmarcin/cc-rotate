@@ -105,7 +105,7 @@ fn find_transcript(profile: &Path, id: &str) -> Option<PathBuf> {
 /// there, such a session would run on that profile's own login, where no swap reaches it, and
 /// stop at that account's limit. A hard link at the same place in the pool (the
 /// `link_app_transcripts` link the other way round) makes `plan_launch` resume it on the pool,
-/// while the app keeps reading the same file. Its folder (`<id>/`) is symlinked with it.
+/// while the app keeps reading the same file. Its folder (`<id>/`) is linked with it (`link_dir`).
 ///
 /// Only a session the app started (`"entrypoint":"claude-desktop"`) is brought over, and
 /// nothing already in the pool is touched. `None` when there is nothing to do or the link
@@ -115,42 +115,127 @@ pub fn adopt_app_transcript(
     rotate_profile: &Path,
     app_profile: &Path,
 ) -> Option<PathBuf> {
-    #[cfg(unix)]
-    {
-        if same_profile(rotate_profile, app_profile) || has_transcript(rotate_profile, id) {
-            return None;
-        }
-        let file = find_transcript(app_profile, id)?;
-        if !started_by_the_app(&file) {
-            return None;
-        }
-        let folder = rotate_profile
-            .join("projects")
-            .join(file.parent()?.file_name()?);
-        let link = folder.join(file.file_name()?);
-        std::fs::create_dir_all(&folder).ok()?;
-        std::fs::hard_link(&file, &link).ok()?;
-        let dir = file.with_extension("");
-        let dir_link = link.with_extension("");
-        if dir.is_dir() && std::fs::symlink_metadata(&dir_link).is_err() {
-            let _ = std::os::unix::fs::symlink(&dir, &dir_link);
-        }
-        Some(link)
+    if same_profile(rotate_profile, app_profile) || has_transcript(rotate_profile, id) {
+        return None;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (id, rotate_profile, app_profile);
-        None
+    let file = find_transcript(app_profile, id)?;
+    if !started_by_the_app(&file) {
+        return None;
     }
+    let folder = rotate_profile
+        .join("projects")
+        .join(file.parent()?.file_name()?);
+    let link = folder.join(file.file_name()?);
+    std::fs::create_dir_all(&folder).ok()?;
+    std::fs::hard_link(&file, &link).ok()?;
+    let dir = file.with_extension("");
+    let dir_link = link.with_extension("");
+    if dir.is_dir() && std::fs::symlink_metadata(&dir_link).is_err() {
+        let _ = link_dir(&dir, &dir_link);
+    }
+    Some(link)
 }
 
 /// Whether the two profiles are one folder.
-#[cfg(unix)]
 fn same_profile(a: &Path, b: &Path) -> bool {
     match (dunce::canonicalize(a), dunce::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
+}
+
+/// Make `link` a link to the folder `dir`: a symlink, or on Windows, where a symlink needs a
+/// privilege (or Developer Mode), a junction, which any user can make on a local volume.
+fn link_dir(dir: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir, link)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(dir, link).or_else(|_| junction(dir, link))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (dir, link);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Make `link`, which must not exist, a junction to the folder `dir`.
+#[cfg(windows)]
+fn junction(dir: &Path, link: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    // From Win32::System::Ioctl and Win32::System::SystemServices, not worth their features.
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+    // A junction names an absolute local path; `dunce` keeps it free of the `\\?\` prefix.
+    let target = dunce::canonicalize(dir)?;
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().collect::<Vec<u16>>();
+    let print = wide(target.as_os_str());
+    let substitute = [wide(std::ffi::OsStr::new(r"\??\")), print.clone()].concat();
+    let bytes = |v: &[u16]| u16::try_from(v.len() * 2).ok();
+    let too_long = || std::io::Error::from(std::io::ErrorKind::InvalidFilename);
+    let (sub_len, print_len) = (
+        bytes(&substitute).ok_or_else(too_long)?,
+        bytes(&print).ok_or_else(too_long)?,
+    );
+    // REPARSE_DATA_BUFFER's MountPointReparseBuffer: the two names, each ending in a NUL.
+    let mut names = substitute;
+    names.push(0);
+    names.extend_from_slice(&print);
+    names.push(0);
+    let data_len = u16::try_from(8 + names.len() * 2).map_err(|_| too_long())?;
+    let mut buf = Vec::with_capacity(8 + usize::from(data_len));
+    buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    for field in [0, sub_len, sub_len + 2, print_len] {
+        buf.extend_from_slice(&field.to_le_bytes());
+    }
+    for unit in names {
+        buf.extend_from_slice(&unit.to_le_bytes());
+    }
+
+    std::fs::create_dir(link)?;
+    let set = std::fs::OpenOptions::new()
+        .access_mode(GENERIC_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(link)
+        .and_then(|folder| {
+            let mut returned = 0u32;
+            // SAFETY: the handle is open for writing; `buf` is a complete reparse buffer that
+            // outlives the call, and its length is passed with it.
+            let ok = unsafe {
+                DeviceIoControl(
+                    folder.as_raw_handle() as _,
+                    FSCTL_SET_REPARSE_POINT,
+                    buf.as_ptr().cast(),
+                    buf.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    if set.is_err() {
+        let _ = std::fs::remove_dir(link);
+    }
+    set
 }
 
 /// The session id that `--resume <id>` or `--resume=<id>` names, if any.
@@ -195,65 +280,56 @@ const ENTRYPOINT_HEAD: u64 = 16 * 1024 * 1024;
 /// it read the history while the session keeps running on the pool: `plan_launch` resumes a
 /// session on the pool whenever the pool holds its transcript. (The app refuses a transcript
 /// that is a symlink; both profiles live under the home folder, so one volume.) The session's
-/// folder of subagent transcripts and tool results (`<id>/`) is symlinked with it.
+/// folder of subagent transcripts and tool results (`<id>/`) is linked with it (`link_dir`).
 ///
 /// Only transcripts whose session the app started (`"entrypoint":"claude-desktop"`) are linked,
 /// and nothing already at a link's place is touched. Errors leave a transcript for the next
 /// sweep.
 pub fn link_app_transcripts(rotate_profile: &Path, app_profile: &Path) -> Vec<PathBuf> {
-    // Only the Unix sweep adds to it.
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut linked = Vec::new();
-    #[cfg(unix)]
-    {
-        if same_profile(rotate_profile, app_profile) {
-            return linked;
-        }
-        let Ok(folders) = std::fs::read_dir(rotate_profile.join("projects")) else {
-            return linked;
+    if same_profile(rotate_profile, app_profile) {
+        return linked;
+    }
+    let Ok(folders) = std::fs::read_dir(rotate_profile.join("projects")) else {
+        return linked;
+    };
+    for folder in folders.flatten() {
+        let Ok(files) = std::fs::read_dir(folder.path()) else {
+            continue;
         };
-        for folder in folders.flatten() {
-            let Ok(files) = std::fs::read_dir(folder.path()) else {
+        let app_folder = app_profile.join("projects").join(folder.file_name());
+        for file in files.flatten() {
+            let path = file.path();
+            let is_transcript = path.extension().is_some_and(|e| e == "jsonl")
+                && file.file_type().is_ok_and(|t| t.is_file());
+            if !is_transcript {
                 continue;
-            };
-            let app_folder = app_profile.join("projects").join(folder.file_name());
-            for file in files.flatten() {
-                let path = file.path();
-                let is_transcript = path.extension().is_some_and(|e| e == "jsonl")
-                    && file.file_type().is_ok_and(|t| t.is_file());
-                if !is_transcript {
-                    continue;
-                }
-                let link = app_folder.join(file.file_name());
-                // Earlier builds made a symlink, which the app now refuses to read: such a
-                // link to this transcript is replaced.
-                let ours = std::fs::read_link(&link).is_ok_and(|to| to == path);
-                if (!ours && std::fs::symlink_metadata(&link).is_ok()) || !started_by_the_app(&path)
-                {
-                    continue;
-                }
-                if std::fs::create_dir_all(&app_folder).is_err()
-                    || (ours && std::fs::remove_file(&link).is_err())
-                    || std::fs::hard_link(&path, &link).is_err()
-                {
-                    continue;
-                }
-                let dir = path.with_extension("");
-                let dir_link = link.with_extension("");
-                if dir.is_dir() && std::fs::symlink_metadata(&dir_link).is_err() {
-                    let _ = std::os::unix::fs::symlink(&dir, &dir_link);
-                }
-                linked.push(link);
             }
+            let link = app_folder.join(file.file_name());
+            // Earlier builds made a symlink, which the app now refuses to read: such a
+            // link to this transcript is replaced.
+            let ours = std::fs::read_link(&link).is_ok_and(|to| to == path);
+            if (!ours && std::fs::symlink_metadata(&link).is_ok()) || !started_by_the_app(&path) {
+                continue;
+            }
+            if std::fs::create_dir_all(&app_folder).is_err()
+                || (ours && std::fs::remove_file(&link).is_err())
+                || std::fs::hard_link(&path, &link).is_err()
+            {
+                continue;
+            }
+            let dir = path.with_extension("");
+            let dir_link = link.with_extension("");
+            if dir.is_dir() && std::fs::symlink_metadata(&dir_link).is_err() {
+                let _ = link_dir(&dir, &dir_link);
+            }
+            linked.push(link);
         }
     }
-    #[cfg(not(unix))]
-    let _ = (rotate_profile, app_profile, ENTRYPOINT_HEAD);
     linked
 }
 
 /// Whether the session of the transcript at `path` was started by the desktop app.
-#[cfg(unix)]
 fn started_by_the_app(path: &Path) -> bool {
     use std::io::{BufRead, Read};
     let Ok(file) = std::fs::File::open(path) else {
@@ -1372,7 +1448,7 @@ mod setup_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod link_tests {
     use super::*;
 
@@ -1403,9 +1479,9 @@ mod link_tests {
         assert_eq!(linked, vec![link.clone()]);
         // A hard link: the app refuses a transcript that is a symlink.
         assert_same_file(&link, &file);
-        assert_eq!(
-            std::fs::read_link(app.join("projects").join(FOLDER).join("abc")).unwrap(),
-            file.with_extension("")
+        assert_links_to_dir(
+            &app.join("projects").join(FOLDER).join("abc"),
+            &file.with_extension(""),
         );
         // What the session writes later shows through the link.
         std::fs::write(&file, "more\n").unwrap();
@@ -1415,13 +1491,57 @@ mod link_tests {
         assert!(link_app_transcripts(&rotate, &app).is_empty());
     }
 
+    /// `link` is a hard link to `file`: a regular file, not a symlink, and one file with it.
     fn assert_same_file(link: &Path, file: &Path) {
-        use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(link).unwrap();
         assert!(meta.file_type().is_file(), "{link:?} is not a regular file");
-        assert_eq!(meta.ino(), std::fs::metadata(file).unwrap().ino());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(meta.ino(), std::fs::metadata(file).unwrap().ino());
+        }
+        // No stable file id on Windows: what is written through one name shows through the other.
+        #[cfg(not(unix))]
+        {
+            let before = std::fs::read(file).unwrap();
+            let mark = b"same-file-mark
+";
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(link)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, mark))
+                .unwrap();
+            let after = std::fs::read(file).unwrap();
+            assert_eq!(
+                after,
+                [before.as_slice(), mark].concat(),
+                "{link:?} is not {file:?}"
+            );
+            std::fs::write(file, before).unwrap();
+        }
     }
 
+    /// `link` is a link to the folder `dir` (a symlink, or a junction on Windows).
+    fn assert_links_to_dir(link: &Path, dir: &Path) {
+        // A junction reads as a symlink too.
+        let meta = std::fs::symlink_metadata(link).unwrap();
+        assert!(meta.file_type().is_symlink(), "{link:?} is not a link");
+        assert_eq!(
+            dunce::canonicalize(link).unwrap(),
+            dunce::canonicalize(dir).unwrap()
+        );
+        // Something made in the folder shows through the link.
+        let probe = format!("probe-{}", std::process::id());
+        std::fs::write(dir.join(&probe), "x").unwrap();
+        assert!(
+            link.join(&probe).is_file(),
+            "{link:?} does not show {dir:?}"
+        );
+        std::fs::remove_file(dir.join(&probe)).unwrap();
+    }
+
+    // Symlinks need a privilege on Windows, and no Windows build made them.
+    #[cfg(unix)]
     #[test]
     fn a_symlink_left_by_an_earlier_build_becomes_a_hard_link() {
         let root = tempfile::tempdir().unwrap();
@@ -1435,6 +1555,8 @@ mod link_tests {
         assert_same_file(&link, &file);
     }
 
+    // Symlinks need a privilege on Windows, and no Windows build made them.
+    #[cfg(unix)]
     #[test]
     fn a_symlink_to_something_else_is_left_alone() {
         let root = tempfile::tempdir().unwrap();
@@ -1527,10 +1649,7 @@ mod link_tests {
         assert_eq!(adopted, Some(pool.clone()));
         // One file in both profiles: what the session writes on the pool shows in the app.
         assert_same_file(&pool, &file);
-        assert_eq!(
-            std::fs::read_link(pool.with_extension("")).unwrap(),
-            file.with_extension("")
-        );
+        assert_links_to_dir(&pool.with_extension(""), &file.with_extension(""));
         // The launch then resumes it on the pool.
         assert!(has_transcript(&rotate, "fork"));
         // Done once.
@@ -1553,6 +1672,29 @@ mod link_tests {
         // Nothing is adopted when the app already uses the pool profile.
         app_transcript(&rotate, "own", DESKTOP_LINE);
         assert_eq!(adopt_app_transcript("own", &rotate, &rotate), None);
+    }
+
+    // `link_dir` falls back to a junction where a symlink needs a privilege; tried directly here,
+    // since a machine in Developer Mode makes the symlink.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_links_a_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("pool").join("abc");
+        std::fs::create_dir_all(dir.join("subagents")).unwrap();
+        let link = root.path().join("app abc");
+
+        junction(&dir, &link).unwrap();
+
+        assert_links_to_dir(&link, &dir);
+        assert!(link.join("subagents").is_dir());
+        // Taken down like a symlink to a folder, leaving the folder.
+        std::fs::remove_dir(&link).unwrap();
+        assert!(dir.join("subagents").is_dir());
+        // A place already taken is refused, and left as it was.
+        std::fs::create_dir(&link).unwrap();
+        assert!(junction(&dir, &link).is_err());
+        assert!(link.is_dir() && !std::fs::symlink_metadata(&link).unwrap().is_symlink());
     }
 
     #[test]

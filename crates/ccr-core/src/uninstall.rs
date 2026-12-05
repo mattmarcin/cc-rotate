@@ -28,7 +28,13 @@ pub const APP_NAME: &str = "cc-rotate-app";
 /// The app's identifier (`tauri.conf.json`), which names the folders its webview keeps data in.
 pub const APP_IDENTIFIER: &str = "com.ccrotate.app";
 /// The programs an install puts in its folder (`scripts/install.*`).
-pub const PROGRAMS: [&str; 3] = ["cc-rotate", "cc-rotate-ctl", "cc-rotate-app"];
+/// `cc-rotate-relay` is installed on Windows only (`relay_service::RELAY_TASK_PROGRAM`).
+pub const PROGRAMS: [&str; 4] = [
+    "cc-rotate",
+    "cc-rotate-ctl",
+    "cc-rotate-app",
+    crate::relay_service::RELAY_TASK_PROGRAM,
+];
 /// The data folder's name where cc-rotate puts it (`Paths::default_data_dir`).
 const DATA_DIR_NAME: &str = "cc-rotate";
 
@@ -1449,7 +1455,7 @@ mod tests {
         );
         assert_eq!(plan.profile_lock.as_ref(), Some(&lock));
         assert_eq!(plan.staging_items, vec![scratch]);
-        assert_eq!(plan.programs.len(), 3);
+        assert_eq!(plan.programs.len(), PROGRAMS.len());
         assert_eq!(plan.sessions, Sessions::Closed);
         assert!(plan.deletes_keychain_item());
         let work = i.paths.home.join(".claude-work").join("settings.json");

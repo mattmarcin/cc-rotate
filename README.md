@@ -91,7 +91,7 @@ cd cc-rotate
 sh scripts/install.sh
 ```
 
-The script builds `cc-rotate`, `cc-rotate-ctl` and the desktop app `cc-rotate-app`, copies them to `~/.local/bin`, and creates the cc-rotate profile from `~/.claude`.
+The script builds `cc-rotate`, `cc-rotate-ctl` and the desktop app `cc-rotate-app` (and on Windows `cc-rotate-relay`, which starts the local proxy of the app account without a console window), copies them to `~/.local/bin`, and creates the cc-rotate profile from `~/.claude`.
 
 | Windows | Linux and macOS | What it does |
 |---|---|---|
@@ -483,7 +483,8 @@ It is off until you turn it on, and covers every session in the cc-rotate profil
 
 1. Run `cc-rotate-ctl app-account <account>`, naming the account the Claude desktop app is signed in to (its label, email or id).
    That account must be in the pool and signed in.
-   cc-rotate picks a port on 127.0.0.1, installs the local proxy as a service that starts at login and restarts when it ends (a LaunchAgent on macOS, a systemd user unit on Linux), and starts it.
+   cc-rotate picks a port on 127.0.0.1, installs the local proxy as a service that starts at login and restarts when it ends (a LaunchAgent on macOS, a systemd user unit on Linux, a scheduled task on Windows), and starts it.
+   On Windows the task runs `cc-rotate-relay`, so no console window opens at login. An install from before that program existed opened one: after upgrading, run `cc-rotate-ctl app-account <account>` again to update the task.
    The account in use stays in use, now through the local proxy.
 2. Start sessions with `cc-rotate`, or from the app with **Desktop app sessions** set up.
    Both give new sessions the local proxy's address.
@@ -560,7 +561,7 @@ It shows what it will remove and asks before going ahead (`--dry-run` only shows
 - observe mode in your other profiles: a status line that was only cc-rotate's goes, and one with `--then` gets back the command you gave it;
 - on macOS, the cc-rotate profile's Keychain item, which holds a working login (run it in Terminal on the Mac, not over SSH);
 - the cc-rotate profile (`~/.claude-rotate`), with the session history and memory Claude Code keeps there (copy its `projects` folder first to keep them), and the data folder (the store, its key and every saved login);
-- `cc-rotate`, `cc-rotate-ctl` and `cc-rotate-app` from the folder they were installed to.
+- `cc-rotate`, `cc-rotate-ctl`, `cc-rotate-app` and (Windows) `cc-rotate-relay` from the folder they were installed to.
 
 Your other profiles keep everything else, and your accounts stay signed in there.
 herdr panes that resume a session with `cc-rotate --resume` can't afterwards: quit those sessions or close the panes.

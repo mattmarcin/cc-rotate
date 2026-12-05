@@ -134,13 +134,40 @@ pub fn systemd_unit(ctl: &Path, env: &[(&str, String)]) -> String {
     out
 }
 
-/// The Task Scheduler task: `cc-rotate-ctl relay run` at `user`'s logon, restarted every
-/// minute after it fails.
+/// The program the Task Scheduler task runs instead of `cc-rotate-ctl relay run`, from the same
+/// folder: it starts the relay without a console window (`crates/ccr-cli/src/relay_task.rs`).
+pub const RELAY_TASK_PROGRAM: &str = "cc-rotate-relay";
+
+/// The `cc-rotate-ctl` in the folder of `program` (`cc-rotate-relay`).
+pub fn ctl_beside(program: &Path) -> PathBuf {
+    program.with_file_name(format!("cc-rotate-ctl{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// What the task runs for `ctl`: `cc-rotate-relay.exe` beside it, which starts `ctl relay run`
+/// without a console window, or `ctl relay run` itself where that program is not installed (a
+/// console window then stays open while the relay runs).
+pub fn task_action(ctl: &Path) -> (PathBuf, &'static str) {
+    // Named by hand: these are Windows paths, whatever platform builds the task.
+    let hidden = ctl.with_file_name(format!("{RELAY_TASK_PROGRAM}.exe"));
+    if hidden.is_file() {
+        (hidden, "")
+    } else {
+        (ctl.to_path_buf(), "relay run")
+    }
+}
+
+/// The Task Scheduler task: `program` with `arguments` (`task_action`) at `user`'s logon,
+/// restarted every minute after it fails.
 /// The logon trigger names `user` (`DOMAIN\name`): one without a user fires at any user's logon,
 /// and only an administrator may create that.
 /// A task cannot set environment variables, so on Windows the relay finds the store and profile
 /// as other commands do.
-pub fn task_xml(ctl: &Path, user: &str) -> String {
+pub fn task_xml(program: &Path, arguments: &str, user: &str) -> String {
+    let arguments = if arguments.is_empty() {
+        String::new()
+    } else {
+        format!("      <Arguments>{}</Arguments>\n", xml_escape(arguments))
+    };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
          <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
@@ -154,10 +181,11 @@ pub fn task_xml(ctl: &Path, user: &str) -> String {
          \x20   <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n\
          \x20   <RestartOnFailure>\n      <Interval>PT1M</Interval>\n      <Count>999</Count>\n    </RestartOnFailure>\n\
          \x20 </Settings>\n\
-         \x20 <Actions Context=\"Author\">\n    <Exec>\n      <Command>{}</Command>\n      <Arguments>relay run</Arguments>\n    </Exec>\n  </Actions>\n\
+         \x20 <Actions Context=\"Author\">\n    <Exec>\n      <Command>{}</Command>\n{}    </Exec>\n  </Actions>\n\
          </Task>\n",
         xml_escape(user),
-        xml_escape(&ctl.to_string_lossy())
+        xml_escape(&program.to_string_lossy()),
+        arguments
     )
 }
 
@@ -449,7 +477,8 @@ impl Service {
                 let file = self.file();
                 // Task Scheduler reads its definitions as UTF-16.
                 let mut bytes = vec![0xFF, 0xFE];
-                for unit in task_xml(ctl, &windows_user()?).encode_utf16() {
+                let (program, arguments) = task_action(ctl);
+                for unit in task_xml(&program, arguments, &windows_user()?).encode_utf16() {
                     bytes.extend_from_slice(&unit.to_le_bytes());
                 }
                 self.write(&file, &bytes)?;
@@ -789,9 +818,37 @@ mod tests {
     }
 
     #[test]
+    fn the_task_runs_the_relay_without_a_window_where_that_program_is_installed() {
+        let bin = tempfile::tempdir().unwrap();
+        let ctl = bin.path().join("cc-rotate-ctl.exe");
+        std::fs::write(&ctl, "").unwrap();
+        // Not installed (an older install): the relay itself, in a console window.
+        assert_eq!(task_action(&ctl), (ctl.clone(), "relay run"));
+
+        let hidden = bin.path().join("cc-rotate-relay.exe");
+        std::fs::write(&hidden, "").unwrap();
+        assert_eq!(task_action(&ctl), (hidden.clone(), ""));
+        let xml = task_xml(&hidden, "", r"PC\me");
+        assert!(
+            xml.contains(&format!(
+                "<Exec>\n      <Command>{}</Command>\n    </Exec>",
+                xml_escape(&hidden.to_string_lossy())
+            )),
+            "{xml}"
+        );
+        assert!(!xml.contains("<Arguments>"), "{xml}");
+        // And it finds the relay's program beside itself.
+        let exe = std::env::consts::EXE_SUFFIX;
+        assert_eq!(
+            ctl_beside(&bin.path().join(format!("cc-rotate-relay{exe}"))),
+            bin.path().join(format!("cc-rotate-ctl{exe}"))
+        );
+    }
+
+    #[test]
     fn task_text() {
         let ctl = Path::new(r"C:\Users\me\bin\cc-rotate-ctl.exe");
-        let xml = task_xml(ctl, r"PC\me & you");
+        let xml = task_xml(ctl, "relay run", r"PC\me & you");
         // A logon trigger without a user needs an administrator to create it.
         assert!(
             xml.contains(
