@@ -3,7 +3,7 @@
   Build cc-rotate from source and install it.
 
 .DESCRIPTION
-  Builds cc-rotate, cc-rotate-ctl and the desktop app in release mode, copies them into -BinDir,
+  Builds cc-rotate, cc-rotate-ctl, cc-rotate-relay and the desktop app in release mode, copies them into -BinDir,
   then runs `cc-rotate-ctl setup` to create the rotation profile from your existing Claude Code
   profile. Safe to run again to upgrade: an existing rotation profile and its logins are kept.
 
@@ -98,6 +98,8 @@ try {
   }
   Install-Exe "cc-rotate.exe"
   Install-Exe "cc-rotate-ctl.exe"
+  # Runs the local proxy for its scheduled task without a console window.
+  Install-Exe "cc-rotate-relay.exe"
   if (-not $SkipApp) { Install-Exe "cc-rotate-app.exe" }
 } finally {
   # Started again even if a build or install step failed, with whichever build is in place.

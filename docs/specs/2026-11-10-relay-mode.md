@@ -190,7 +190,13 @@ The relay runs as a per-user service that restarts it when it ends:
 
 - macOS: a LaunchAgent, `~/Library/LaunchAgents/cc-rotate.relay.plist`, with `RunAtLoad` and `KeepAlive`.
 - Linux: a systemd user unit, `cc-rotate-relay.service`, with `Restart=always`.
-- Windows: a Task Scheduler task at logon that restarts on failure (not run yet, like the rest of Windows desktop support, main 24.4).
+- Windows: a Task Scheduler task, `cc-rotate-relay`, at logon that restarts on failure.
+  It runs `cc-rotate-relay.exe` from the folder of `cc-rotate-ctl`: `cc-rotate-ctl` is a console program, and a task that starts one at logon opens a console window that stays open, empty, while the relay runs (closing it ends the relay; seen 2026-12-05).
+  `cc-rotate-relay.exe` has no console. It starts `cc-rotate-ctl relay run` with a console that has no window (`CREATE_NO_WINDOW`), which the relay's own console programs share, and sets `CC_ROTATE_RELAY_SERVICE=1`, which a task cannot set itself.
+  It waits for the relay, exits with its exit code, so the task sees the same result as when it ran the relay itself, and keeps it in a job that ends it when `cc-rotate-relay.exe` ends, so ending the task ends the relay; what the relay starts leaves the job.
+  (`conhost.exe --headless` hides the window too, but it exits with 0 whatever the relay's exit code, and ending it leaves the relay running.)
+  Where `cc-rotate-relay.exe` is not installed, the task runs `cc-rotate-ctl relay run` itself.
+  The task is written by `app-account <account>`, so an install made before this program existed keeps the old task until that runs again.
 
 Only one relay runs: it holds an OS file lock on `<data dir>/relay.lock`, which the system releases when the process ends however it ends, and binds the fixed port.
 A relay a launcher started exits quietly when another relay holds the lock; one the service started (its definition sets `CC_ROTATE_RELAY_SERVICE=1`) waits for the lock instead, so the service does not restart it over and over.
