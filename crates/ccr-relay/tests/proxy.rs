@@ -2351,6 +2351,36 @@ async fn connect_needs_the_secret_as_its_password() {
     assert!(fake.seen().is_empty());
 }
 
+/// git asks without the password first, and sends its CONNECT again on the same connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_can_be_sent_again_with_the_password_on_the_same_connection() {
+    let fake = fake_upstream().await;
+    let (relay, _files, _dir) = proxy_relay(fake.addr, Switch::new(token(7, "pool-token"))).await;
+    let target = fake.addr.to_string();
+    let (mut tcp, head) = connect_through(&relay, &target, None).await;
+    assert!(head.starts_with("HTTP/1.1 407 "), "{head}");
+    let auth = ccr_core::relay_proto::proxy_authorization("ccr", &relay.cfg);
+    tcp.write_all(
+        format!(
+            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: {auth}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let head = read_head(&mut tcp).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let resp = sender
+        .send_request(api_request("GET", "/v1/models", DESKTOP_UA))
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-token"], "app-token");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_to_another_host_is_a_tunnel() {
     let fake = fake_upstream().await;

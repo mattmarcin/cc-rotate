@@ -162,19 +162,24 @@ pub(crate) async fn serve_connect(mut stream: TcpStream, state: Arc<State>, watc
     let Some(tls) = state.proxy.clone() else {
         return answer(&mut stream, "404 Not Found", "").await;
     };
-    let Ok(Some(head)) = tokio::time::timeout(HANDSHAKE_WITHIN, read_head(&mut stream)).await
-    else {
-        return answer(&mut stream, "400 Bad Request", "").await;
+    // A client that was not asked for the password yet (git, Claude Code) sends its CONNECT
+    // again with it once the proxy asks, and may do so on the same connection.
+    let mut asked = 0;
+    let head = loop {
+        let Ok(Some(head)) = tokio::time::timeout(HANDSHAKE_WITHIN, read_head(&mut stream)).await
+        else {
+            return answer(&mut stream, "400 Bad Request", "").await;
+        };
+        if relay_proto::proxy_authorized(head.authorization.as_deref(), PROXY_USER, &state.cfg) {
+            break head;
+        }
+        asked += 1;
+        let text = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"cc-rotate\"\r\nContent-Length: 0\r\n\r\n";
+        if asked > 2 || stream.write_all(text.as_bytes()).await.is_err() {
+            let _ = stream.shutdown().await;
+            return;
+        }
     };
-    if !relay_proto::proxy_authorized(head.authorization.as_deref(), PROXY_USER, &state.cfg) {
-        // Claude Code sends the password in its proxy address once the proxy asks for it.
-        return answer(
-            &mut stream,
-            "407 Proxy Authentication Required",
-            "Proxy-Authenticate: Basic realm=\"cc-rotate\"\r\n",
-        )
-        .await;
-    }
     let Some((host, port)) = relay_proto::connect_target(&head.target) else {
         return answer(&mut stream, "400 Bad Request", "").await;
     };

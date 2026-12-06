@@ -63,7 +63,9 @@ export function describe(e: EventRow, labelOf: (id: number | null) => string): {
     case "dead_login":
       return e.reason === "sign_in_ended"
         ? { parts: [from, "'s sign-in ended"], tone: "danger" }
-        : { parts: [from, "'s login stopped working"], tone: "danger" };
+        : e.reason === "no_saved_login"
+          ? { parts: [from, " has no saved login"], tone: "danger" }
+          : { parts: [from, "'s login stopped working"], tone: "danger" };
     case "login_expiring": {
       const at = e.detail?.expires_at as number | undefined;
       return { parts: [from, "'s sign-in ends", at ? ` on ${new Date(at).toLocaleDateString([], { weekday: "long", month: "short", day: "numeric" })}` : " soon"], tone: "warn" };

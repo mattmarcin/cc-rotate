@@ -68,6 +68,24 @@ fn sign_ins(store: &Store, now_ms: i64) -> Result<()> {
             continue;
         }
         let Some(meta) = store.credential_meta(account.id)? else {
+            // No saved login at all (lost with a damaged store, say): nothing can swap to it,
+            // and the app must not show it as ready.
+            if matches!(account.state, AccountState::Parked | AccountState::Paused) {
+                store.immediate(|s| {
+                    if s.credential_meta(account.id)?.is_some() {
+                        return Ok(());
+                    }
+                    s.set_state(account.id, AccountState::NeedsLogin)?;
+                    s.log_event(
+                        kind::DEAD_LOGIN,
+                        Some(account.id),
+                        None,
+                        Some("no_saved_login"),
+                        Some(json!({ "label": account.label })),
+                    )?;
+                    Ok(())
+                })?;
+            }
             continue;
         };
         let Some(ends) = meta.refresh_expires_at else {
@@ -282,6 +300,29 @@ mod tests {
         assert_eq!(dead[0].reason.as_deref(), Some("sign_in_ended"));
         scan(&store, now + 60_000).unwrap();
         assert_eq!(events(&store, kind::DEAD_LOGIN).len(), 1);
+    }
+
+    #[test]
+    fn an_account_without_a_saved_login_is_signed_out_unless_it_is_in_use() {
+        let now = 1_000 * DAY_MS;
+        for (state, after) in [
+            (AccountState::Parked, AccountState::NeedsLogin),
+            (AccountState::Active, AccountState::Active),
+        ] {
+            let (store, id) = store_with(state, now + DAY_MS * 20, now + DAY_MS * 20);
+            store
+                .conn()
+                .execute("DELETE FROM credentials WHERE account_id = ?1", [id])
+                .unwrap();
+            scan(&store, now).unwrap();
+            scan(&store, now + 60_000).unwrap();
+            assert_eq!(store.account(id).unwrap().unwrap().state, after);
+            let dead = events(&store, kind::DEAD_LOGIN);
+            assert_eq!(dead.len(), usize::from(after == AccountState::NeedsLogin));
+            if let Some(event) = dead.first() {
+                assert_eq!(event.reason.as_deref(), Some("no_saved_login"));
+            }
+        }
     }
 
     #[test]
