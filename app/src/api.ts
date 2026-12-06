@@ -332,6 +332,15 @@ export type SwapOutcome =
   | { outcome: "skipped"; why: string }
   | { outcome: "pool_exhausted" };
 
+/** The local proxy that puts the Claude desktop app's Code sessions on the pool. */
+export interface DesktopProxy {
+  state: "off" | "on" | "stale" | "foreign" | "unreadable";
+  /** The app account's label; null while the app account is off, and the proxy can't be turned on. */
+  app_account: string | null;
+  settings: string;
+  detail: string | null;
+}
+
 export const api = {
   snapshot: () => invoke<Snapshot>("snapshot"),
   /** Samples since `sinceMs`, after each account's last sample before it. */
@@ -356,6 +365,8 @@ export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   autostartEnabled: () => invoke<boolean>("autostart_enabled"),
   setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
+  desktopProxy: () => invoke<DesktopProxy>("desktop_proxy"),
+  setDesktopProxy: (on: boolean) => invoke<DesktopProxy>("set_desktop_proxy", { on }),
   /** Open a running sign-in's page again. */
   openLoginPage: (id: string) => invoke<void>("open_login_page", { id }),
   startLogin: (email: string | null, label: string | null, relogin: number | null, expectEmail: string | null = null) =>

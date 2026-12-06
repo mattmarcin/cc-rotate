@@ -58,6 +58,8 @@ fn main() {
             commands::app_info,
             commands::autostart_enabled,
             commands::set_autostart,
+            commands::desktop_proxy,
+            commands::set_desktop_proxy,
             login_flow::open_login_page,
             login_flow::start_login,
             login_flow::submit_login_code,

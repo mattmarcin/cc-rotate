@@ -704,6 +704,7 @@ pub fn desktop(
     setup: &ccr_core::desktop::Setup,
     ctl: &std::path::Path,
     relay_home: Option<&str>,
+    proxy: Option<&ccr_core::desktop_proxy::State>,
 ) -> String {
     use ccr_core::desktop::{self, Launcher, Platform, Policy};
     use std::fmt::Write as _;
@@ -816,10 +817,37 @@ pub fn desktop(
              To have every session act as the app's account, run `cc-rotate-ctl app-account <the account the app is signed in to>`.\n",
         ),
     }
-    if setup.platform == Platform::Windows {
-        out.push_str("This has not been tried in the Windows app yet.\n");
-    }
+    out.push_str(&desktop_proxy_note(proxy, relay_home.is_some()));
     out
+}
+
+/// The part of `desktop` about the local proxy as the desktop sessions' HTTPS proxy.
+fn desktop_proxy_note(proxy: Option<&ccr_core::desktop_proxy::State>, app_account: bool) -> String {
+    use ccr_core::desktop_proxy::State;
+    let on = "`cc-rotate-ctl desktop --proxy on`";
+    let off = "`cc-rotate-ctl desktop --proxy off`";
+    let text = match proxy {
+        None => return String::new(),
+        Some(State::On) if app_account => format!(
+            "The local proxy for desktop sessions is on: sessions the Claude app starts send their model requests on the pool account in use, whether or not the app uses the launcher. Turn it off with {off}."
+        ),
+        Some(State::On) => format!(
+            "The local proxy for desktop sessions is on, but the app account is off, so it only forwards, and sessions get connection errors once it has left. Turn the app account on, or run {off}."
+        ),
+        Some(State::Stale) => format!(
+            "The Claude app's profile names a cc-rotate proxy that is not this one (another port, secret or certificate), so its sessions get connection errors. Run {on} to set it again, or {off}."
+        ),
+        Some(State::Off) => format!(
+            "An app that ignores the launcher (the Windows app 18.35363, signed in to claude.ai, does) still runs its sessions on its own account. {on} sends their model requests through the local proxy instead; it needs the app account."
+        ),
+        Some(State::Foreign(name)) => format!(
+            "The Claude app's profile sets {name} to something that is not cc-rotate's, so the local proxy cannot be used for desktop sessions."
+        ),
+        Some(State::Unreadable(why)) => {
+            format!("The Claude app's settings could not be read ({why}).")
+        }
+    };
+    format!("\n{text}\n")
 }
 
 #[cfg(test)]
@@ -1106,7 +1134,7 @@ mod tests {
             launcher_foreign: false,
         };
         let ctl = std::path::Path::new("/usr/local/bin/cc-rotate-ctl");
-        let on = desktop(&setup, ctl, Some("work"));
+        let on = desktop(&setup, ctl, Some("work"), None);
         assert!(
             on.contains(
                 "The app account is work: sessions act as work (the desktop app's account)"
@@ -1119,7 +1147,7 @@ mod tests {
         );
         assert!(!on.contains("don't open"), "{on}");
 
-        let off = desktop(&setup, ctl, None);
+        let off = desktop(&setup, ctl, None, None);
         assert!(off.contains("The app account is off"), "{off}");
         assert!(
             off.contains("don't open in the app's artifact pane"),

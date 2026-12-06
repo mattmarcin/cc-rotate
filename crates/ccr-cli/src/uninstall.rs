@@ -88,8 +88,20 @@ pub fn run(profile: Option<PathBuf>, dry_run: bool, yes: bool, force: bool) -> R
         }
     }
 
+    // Before the local proxy goes: a session in the app's profile that still named it would get
+    // connection errors (spec 24.7).
+    let app_settings = ccr_core::desktop_proxy::app_settings_file(&paths.home);
+    let proxy_off = ccr_core::desktop_proxy::turn_off_if_ours(&app_settings, &paths.data_dir);
     let out = uninstall::run(&system, &plan, &exe);
     println!();
+    match proxy_off {
+        Ok(true) => println!("Took the local proxy out of {}.", app_settings.display()),
+        Ok(false) => {}
+        Err(e) => eprintln!(
+            "error: {} may still name the local proxy ({e:#}); remove HTTPS_PROXY and NODE_EXTRA_CA_CERTS from its \"env\" by hand",
+            app_settings.display()
+        ),
+    }
     for line in &out.done {
         println!("{line}");
     }

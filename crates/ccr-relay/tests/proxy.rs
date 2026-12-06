@@ -2136,3 +2136,315 @@ async fn compressed_response_is_not_read() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(relay.events.costs.lock().unwrap().is_empty());
 }
+
+// The relay as a session's HTTPS proxy (`ccr_core::desktop_proxy`).
+
+const DESKTOP_UA: &str = "claude-cli/2.1.335 (external, claude-desktop)";
+
+/// A relay that answers `CONNECT`, with a new certificate in a folder of its own.
+async fn proxy_relay(
+    addr: SocketAddr,
+    logins: Arc<dyn Logins>,
+) -> (Relay, ccr_core::desktop_proxy::Files, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ccr_core::desktop_proxy::files(dir.path());
+    let generated = ccr_core::desktop_proxy::generate().unwrap();
+    ccr_core::desktop_proxy::write_files(&files, &generated).unwrap();
+    let options = Options {
+        proxy: Some(files.clone()),
+        ..Options::default()
+    };
+    let relay = relay_holding(addr, logins, Arc::new(Recorder::default()), options).await;
+    (relay, files, dir)
+}
+
+/// Send a `CONNECT` for `target` and read the answer's head.
+async fn connect_through<E>(
+    relay: &Relay<E>,
+    target: &str,
+    password: Option<&str>,
+) -> (tokio::net::TcpStream, String) {
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", relay.cfg.port))
+        .await
+        .unwrap();
+    let auth = match password {
+        Some(secret) => {
+            let cfg = RelayConfig {
+                port: relay.cfg.port,
+                secret: secret.into(),
+            };
+            format!(
+                "Proxy-Authorization: {}\r\n",
+                ccr_core::relay_proto::proxy_authorization("ccr", &cfg)
+            )
+        }
+        None => String::new(),
+    };
+    tcp.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth}\r\n").as_bytes())
+        .await
+        .unwrap();
+    let head = read_head(&mut tcp).await;
+    (tcp, head)
+}
+
+/// Read up to and including an empty line, a byte at a time so nothing after it is taken.
+async fn read_head<T: tokio::io::AsyncRead + Unpin>(stream: &mut T) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read(&mut byte).await.unwrap_or(0) == 0 {
+            break;
+        }
+        head.push(byte[0]);
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+/// TLS to `name` over a tunnel the relay opened, trusting only the proxy's own authority.
+async fn tls_over(
+    tcp: tokio::net::TcpStream,
+    files: &ccr_core::desktop_proxy::Files,
+    name: &str,
+) -> std::io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    use rustls_pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pki_types::CertificateDer::pem_file_iter(&files.ca).unwrap() {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let name = rustls_pki_types::ServerName::try_from(name.to_string()).unwrap();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await
+}
+
+/// An HTTP/1.1 client on a connection to `api.anthropic.com` through the relay as a proxy.
+async fn api_through<E>(
+    relay: &Relay<E>,
+    files: &ccr_core::desktop_proxy::Files,
+) -> hyper::client::conn::http1::SendRequest<Full<Bytes>> {
+    let (tcp, head) = connect_through(relay, "api.anthropic.com:443", Some(S)).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let tls = tls_over(tcp, files, "api.anthropic.com").await.unwrap();
+    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    sender
+}
+
+fn api_request(method: &str, path: &str, user_agent: &str) -> Request<Full<Bytes>> {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "api.anthropic.com")
+        .header("user-agent", user_agent)
+        .header("authorization", "Bearer app-token")
+        .header("x-claude-code-session-id", "sess-9")
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(
+            r#"{"model":"claude-x","messages":[{"role":"user","content":"hi"}]}"#,
+        )))
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proxied_desktop_model_request_gets_pool_token() {
+    let fake = fake_upstream().await;
+    let (relay, files, _dir) = proxy_relay(fake.addr, Switch::new(token(7, "pool-token"))).await;
+    let mut api = api_through(&relay, &files).await;
+
+    let resp = api
+        .send_request(api_request("POST", "/v1/messages?beta=true", DESKTOP_UA))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-token"], "pool-token");
+    assert_eq!(&body_of(resp).await[..], b"{\"ok\":true}");
+
+    // Anything else of the same session keeps the app's own login, on the same connection.
+    let resp = api
+        .send_request(api_request("GET", "/api/oauth/profile", DESKTOP_UA))
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-token"], "app-token");
+    body_of(resp).await;
+
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].path, "/v1/messages?beta=true");
+    assert_eq!(seen[0].headers["authorization"], "Bearer pool-token");
+    assert_eq!(seen[0].headers["x-claude-code-session-id"], "sess-9");
+    assert_eq!(seen[1].path, "/api/oauth/profile");
+    assert_eq!(seen[1].headers["authorization"], "Bearer app-token");
+    // The reading is recorded for the pool account, as for any relayed session.
+    assert_eq!(relay.events.statuses(), vec![(7, 200)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proxied_request_of_another_claude_code_keeps_its_login() {
+    let fake = fake_upstream().await;
+    let (relay, files, _dir) = proxy_relay(fake.addr, Switch::new(token(7, "pool-token"))).await;
+    let mut api = api_through(&relay, &files).await;
+    for ua in ["claude-cli/2.1.335 (external, cli)", "curl/8.7.1"] {
+        let resp = api
+            .send_request(api_request("POST", "/v1/messages", ua))
+            .await
+            .unwrap();
+        assert_eq!(resp.headers()["x-token"], "app-token", "{ua}");
+        body_of(resp).await;
+    }
+    assert!(relay.events.statuses().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proxied_model_request_is_only_forwarded_with_the_app_account_off() {
+    struct Off;
+    impl ccr_relay::Lifecycle for Off {
+        fn mode_on(&self) -> bool {
+            false
+        }
+    }
+    let fake = fake_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let files = ccr_core::desktop_proxy::files(dir.path());
+    ccr_core::desktop_proxy::write_files(&files, &ccr_core::desktop_proxy::generate().unwrap())
+        .unwrap();
+    let options = Options {
+        proxy: Some(files.clone()),
+        lifecycle: Arc::new(Off),
+        ..Options::default()
+    };
+    let relay = relay_holding(
+        fake.addr,
+        Switch::new(token(7, "pool-token")),
+        Arc::new(Recorder::default()),
+        options,
+    )
+    .await;
+    let mut api = api_through(&relay, &files).await;
+    let resp = api
+        .send_request(api_request("POST", "/v1/messages", DESKTOP_UA))
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-token"], "app-token");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_needs_the_secret_as_its_password() {
+    let fake = fake_upstream().await;
+    let (relay, _files, _dir) = proxy_relay(fake.addr, Switch::new(token(7, "pool-token"))).await;
+    let wrong = "f".repeat(64);
+    for password in [None, Some(wrong.as_str())] {
+        for target in ["api.anthropic.com:443", &fake.addr.to_string()] {
+            let (_tcp, head) = connect_through(&relay, target, password).await;
+            assert!(head.starts_with("HTTP/1.1 407 "), "{head}");
+            assert!(head.contains("Proxy-Authenticate: Basic"), "{head}");
+        }
+    }
+    assert!(fake.seen().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_to_another_host_is_a_tunnel() {
+    let fake = fake_upstream().await;
+    let (relay, _files, _dir) = proxy_relay(fake.addr, Switch::new(token(7, "pool-token"))).await;
+    let (tcp, head) = connect_through(&relay, &fake.addr.to_string(), Some(S)).await;
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    // Even a model request of a desktop session: a tunnel is never read.
+    let resp = sender
+        .send_request(api_request("POST", "/v1/messages", DESKTOP_UA))
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-token"], "app-token");
+    assert!(relay.events.statuses().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_to_a_host_that_is_not_there_is_a_bad_gateway() {
+    let fake = fake_upstream().await;
+    let (relay, _files, _dir) = proxy_relay(fake.addr, Switch::new(token(7, "pool-token"))).await;
+    let gone = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let (_tcp, head) = connect_through(&relay, &gone.to_string(), Some(S)).await;
+    assert!(head.starts_with("HTTP/1.1 502 "), "{head}");
+    let (_tcp, head) = connect_through(&relay, "not-a-target", Some(S)).await;
+    assert!(head.starts_with("HTTP/1.1 400 "), "{head}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_proxys_authority_vouches_for_no_other_host() {
+    let fake = fake_upstream().await;
+    let (relay, files, _dir) = proxy_relay(fake.addr, Switch::new(token(7, "pool-token"))).await;
+    let (tcp, _) = connect_through(&relay, "api.anthropic.com:443", Some(S)).await;
+    assert!(tls_over(tcp, &files, "claude.ai").await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_is_not_answered_without_a_certificate() {
+    let fake = fake_upstream().await;
+    let relay = relay_to(fake.addr, Switch::new(token(7, "pool-token"))).await;
+    let (_tcp, head) = connect_through(&relay, "api.anthropic.com:443", Some(S)).await;
+    assert!(!head.starts_with("HTTP/1.1 200 "), "{head}");
+    let (_tcp, head) = connect_through(&relay, &fake.addr.to_string(), Some(S)).await;
+    assert!(!head.starts_with("HTTP/1.1 200 "), "{head}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proxied_protocol_switch_is_passed_both_ways() {
+    // An upstream that agrees to switch protocols, then echoes.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (heads_tx, mut heads) = mpsc::channel::<String>(1);
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let head = read_head(&mut stream).await;
+        heads_tx.send(head).await.unwrap();
+        stream
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        while let Ok(n) = stream.read(&mut buf).await {
+            if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+    });
+    let (relay, files, _dir) = proxy_relay(addr, Switch::new(token(7, "pool-token"))).await;
+    let (tcp, _) = connect_through(&relay, "api.anthropic.com:443", Some(S)).await;
+    let mut tls = tls_over(tcp, &files, "api.anthropic.com").await.unwrap();
+    tls.write_all(
+        b"GET /v1/ws HTTP/1.1\r\nHost: api.anthropic.com\r\nConnection: Upgrade\r\nUpgrade: echo\r\nAuthorization: Bearer app-token\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let head = read_head(&mut tls).await;
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    assert!(
+        head.to_ascii_lowercase().contains("upgrade: echo"),
+        "{head}"
+    );
+    let sent = heads.recv().await.unwrap().to_ascii_lowercase();
+    assert!(sent.starts_with("get /v1/ws http/1.1"), "{sent}");
+    assert!(sent.contains("upgrade: echo"), "{sent}");
+    assert!(sent.contains("authorization: bearer app-token"), "{sent}");
+    tls.write_all(b"ping").await.unwrap();
+    let mut back = [0u8; 4];
+    tls.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"ping");
+}

@@ -335,3 +335,70 @@ pub fn set_autostart(app: AppHandle, enabled: bool) -> CmdResult<()> {
     }
     Ok(())
 }
+
+/// Where the local proxy for the Claude desktop app's Code sessions stands (spec section 24.7).
+#[derive(Serialize)]
+pub struct DesktopProxy {
+    /// `off`, `on`, `stale` (a cc-rotate proxy that is not this one), `foreign` (another
+    /// program's proxy) or `unreadable`.
+    state: &'static str,
+    /// The app account's label while the app account is on: the proxy needs it.
+    app_account: Option<String>,
+    /// The settings file the proxy is written to.
+    settings: String,
+    /// What is in the way, for `foreign` and `unreadable`.
+    detail: Option<String>,
+}
+
+fn desktop_proxy_of(store: &Store, paths: &Paths) -> anyhow::Result<DesktopProxy> {
+    use ccr_core::desktop_proxy::{self, State};
+    let settings = desktop_proxy::default_app_settings_file()?;
+    let (state, detail) = match desktop_proxy::read_state(&settings, &paths.data_dir) {
+        State::Off => ("off", None),
+        State::On => ("on", None),
+        State::Stale => ("stale", None),
+        State::Foreign(what) => ("foreign", Some(what)),
+        State::Unreadable(why) => ("unreadable", Some(why)),
+    };
+    let app_account = match ccr_core::relay::home(store)? {
+        Some(id) => Some(
+            store
+                .account(id)?
+                .map_or_else(|| format!("account {id}"), |a| a.label),
+        ),
+        None => None,
+    };
+    Ok(DesktopProxy {
+        state,
+        app_account,
+        settings: settings.display().to_string(),
+        detail,
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_proxy() -> CmdResult<DesktopProxy> {
+    blocking(desktop_proxy_of).await
+}
+
+/// Turn the local proxy for desktop sessions on or off, as `cc-rotate-ctl desktop --proxy` does.
+#[tauri::command]
+pub async fn set_desktop_proxy(on: bool) -> CmdResult<DesktopProxy> {
+    blocking(move |store, paths| {
+        use ccr_core::desktop_proxy;
+        let settings = desktop_proxy::default_app_settings_file()?;
+        if on {
+            let Some(cfg) = ccr_core::relay::launch_config(&paths.data_dir)? else {
+                anyhow::bail!(
+                    "The local proxy needs the app account. Run `cc-rotate-ctl app-account <the account the Claude app is signed in to>` first."
+                );
+            };
+            desktop_proxy::turn_on(&settings, &paths.data_dir, &cfg)?;
+            ccr_core::relay::ensure_running("the app's desktop proxy setting", &cfg);
+        } else {
+            desktop_proxy::turn_off(&settings)?;
+        }
+        desktop_proxy_of(store, paths)
+    })
+    .await
+}

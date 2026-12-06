@@ -350,6 +350,7 @@ When its input or output isn't a terminal, it prints the status once and exits.
 | `cc-rotate-ctl events` | Recent swaps, logins and problems. |
 | `cc-rotate-ctl doctor` | Check the profile, the store and Claude Code. |
 | `cc-rotate-ctl desktop` | Show whether the Claude desktop app's Code sessions run on the pool, and print the commands that turn that on or off (see **Desktop app sessions**). It also says whether the app account is on, and which account it is. |
+| `cc-rotate-ctl desktop --proxy on` / `--proxy off` | Send the desktop app's Code sessions through the app account's local proxy, for an app that ignores the launcher (see **Desktop app sessions**). |
 | `cc-rotate-ctl app-account` | Show the app account (or that it is off), the local proxy's address and whether it answers (see **App account**). |
 | `cc-rotate-ctl app-account <account>` / `app-account off` | Make the account the desktop app is signed in to the app account, or turn the app account off (`off` always means off). |
 | `cc-rotate-ctl backup <file>` | Print a daily backup of the profile's login file, decrypted. It contains tokens, so keep the output private. |
@@ -469,9 +470,31 @@ What to know:
 
 - **Artifacts.** An artifact belongs to the account that published it, and the app's artifact pane opens it with the app's own sign-in, so one published while another account was in use shows "This artifact has been deleted or is no longer available" there. Your claude.ai connectors in a session also follow the account in use. The app account fixes both (see **App account**).
 - **Swaps happen at a limit.** Desktop sessions don't run a status line, so cc-rotate gets no usage readings from them: a desktop session swaps when it stops at a limit, and is woken on the next account. Sessions in a terminal still swap before a limit. With the app account on, desktop sessions swap before a limit too.
-- **Windows** works the same way by design, but has not been tried in the Windows app yet.
+- **Windows.** The Windows app 18.35363, signed in to claude.ai, ignores the launcher: it uses one only in third-party mode. `cc-rotate-ctl doctor` says so on its **Desktop app** line. Use the local proxy instead (below).
 - **WSL sessions** the app runs inside WSL don't go through a launcher, so they stay on the app's account.
 - **Organization-managed computers.** When device management sets the app's policies or Claude Code's managed settings, `cc-rotate-ctl desktop` prints nothing that would replace them and says what to ask your administrator for.
+
+### When the app ignores the launcher: the local proxy
+
+Newer versions of the app start Code sessions without the launcher while you are signed in to claude.ai, in `~/.claude` and on the app's own login.
+You can put those sessions on the pool through the app account's local proxy instead:
+
+1. Turn the app account on, naming the account the app is signed in to: `cc-rotate-ctl app-account <account>` (see **App account**).
+2. Run `cc-rotate-ctl desktop --proxy on`, or tick **Run the Claude app's Code sessions on the pool** under **Claude desktop app** in the cc-rotate app's settings.
+3. Start a new Code session in the app. Sessions already open keep going as before until you restart them.
+
+This adds two lines to `env` in `~/.claude/settings.json` (a copy of the file as it was is kept next to it): Claude Code sessions there send their traffic through the local proxy and trust a certificate cc-rotate made for `api.anthropic.com`.
+The proxy puts the pool account in use on the model requests of the app's sessions and passes everything else on unchanged, so the sessions still act as the app's account: artifacts and connectors work as before.
+`claude` started in a terminal keeps its own login.
+
+`cc-rotate-ctl desktop --proxy off` takes the two lines out again; so do `app-account off` and `uninstall`.
+
+What to know:
+
+- **Run it from a normal terminal on Windows**, not from a session inside the Claude app (and start the cc-rotate app yourself): Windows gives the app's sessions their own copy of files they create under `AppData\Local`, so cc-rotate's data would end up in two places.
+- **The proxy has to run.** While the two lines are there, every Claude Code session in `~/.claude` needs the local proxy and gets connection errors without it. cc-rotate keeps it running; `cc-rotate-ctl doctor` reports it on the **App account** and **Desktop app** lines.
+- **The certificate** is valid only for `api.anthropic.com`, only Claude Code in `~/.claude` is told to trust it, and the key that could sign another one is thrown away when it is made. The proxy reads no other host's traffic.
+- **It may stop working.** Claude Code deliberately ignores a changed API address in the app's sessions; the proxy setting gets around that, and a later version may close it. It has been seen working in the Windows app 18.35363 with Claude Code 2.1.319. If sessions fail after an update, run `cc-rotate-ctl desktop --proxy off`.
 
 ## App account
 

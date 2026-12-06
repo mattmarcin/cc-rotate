@@ -6,6 +6,7 @@
 
 pub mod events;
 pub mod login;
+pub mod proxy;
 
 use std::borrow::Cow;
 use std::convert::Infallible;
@@ -34,6 +35,7 @@ use zeroize::Zeroizing;
 
 pub use events::{StoreEvents, StoreSwaps, Swaps};
 pub use login::{Renewals, StoreLogins, StoreRenewals};
+pub use proxy::ProxyTls;
 
 /// The only address the relay sends requests to in a release build.
 const ANTHROPIC: &str = "https://api.anthropic.com";
@@ -67,6 +69,9 @@ pub struct Options {
     pub program_at_start: Option<Fingerprint>,
     /// Says whether relay mode is on, and removes the relay's service when it leaves for good.
     pub lifecycle: Arc<dyn Lifecycle>,
+    /// The certificate files of the relay as a session's HTTPS proxy
+    /// (`ccr_core::desktop_proxy`); `None` and it answers no `CONNECT` request.
+    pub proxy: Option<ccr_core::desktop_proxy::Files>,
 }
 
 impl Default for Options {
@@ -78,6 +83,7 @@ impl Default for Options {
             program: None,
             program_at_start: None,
             lifecycle: Arc::new(Stays),
+            proxy: None,
         }
     }
 }
@@ -105,6 +111,12 @@ pub trait Lifecycle: Send + Sync {
     /// Relay mode is off and no request came for `Options::idle_exit`: remove the relay's
     /// service and `relay.json`, so nothing starts the relay again.
     fn retire(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// The relay has left because its program was replaced, and its port is free: start the new
+    /// program where no service manager does (a Windows task restarts only what failed).
+    fn replaced(&self) -> Result<()> {
         Ok(())
     }
 }
@@ -289,6 +301,8 @@ pub struct Upstream {
     scheme: http::uri::Scheme,
     authority: http::uri::Authority,
     client: Client<Connector, Full<Bytes>>,
+    /// For a request that asks to switch protocols (a WebSocket), which HTTP/2 cannot carry.
+    upgrades: Client<Connector, Full<Bytes>>,
 }
 
 impl Upstream {
@@ -312,25 +326,33 @@ impl Upstream {
             .authority()
             .cloned()
             .context("the upstream has no host")?;
-        let builder = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_provider_and_platform_verifier(rustls::crypto::ring::default_provider())
-            .context("setting up TLS with the system's roots")?;
-        let builder = if https_only {
-            builder.https_only()
-        } else {
-            builder.https_or_http()
+        let builder = || -> Result<_> {
+            let builder = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_provider_and_platform_verifier(rustls::crypto::ring::default_provider())
+                .context("setting up TLS with the system's roots")?;
+            Ok(if https_only {
+                builder.https_only()
+            } else {
+                builder.https_or_http()
+            })
         };
-        let connector = builder.enable_http1().enable_http2().build();
+        let connector = builder()?.enable_http1().enable_http2().build();
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_timer(TokioTimer::new())
             .timer(TokioTimer::new())
             .build(connector);
+        // A connection that switched protocols is never used again, so none is kept.
+        let upgrades = Client::builder(TokioExecutor::new())
+            .pool_max_idle_per_host(0)
+            .timer(TokioTimer::new())
+            .build(builder()?.enable_http1().build());
         Ok(Upstream {
             origin: format!("{scheme}://{authority}"),
             scheme,
             authority,
             client,
+            upgrades,
         })
     }
 
@@ -355,6 +377,17 @@ struct State {
     in_flight: Arc<InFlight>,
     /// When the last request with the relay's secret arrived, or the relay started.
     last_request: std::sync::Mutex<tokio::time::Instant>,
+    /// The relay as a session's HTTPS proxy, when its certificate files are known.
+    proxy: Option<Arc<ProxyTls>>,
+}
+
+impl State {
+    /// A request with the relay's secret arrived: an idle relay stays.
+    fn touch(&self) {
+        if let Ok(mut last) = self.last_request.lock() {
+            *last = tokio::time::Instant::now();
+        }
+    }
 }
 
 /// How many requests are in flight: from their arrival until their response's body has gone
@@ -507,7 +540,9 @@ pub async fn serve(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first tick is at once.
     ticks.tick().await;
+    let proxy = options.proxy.clone().map(|f| Arc::new(ProxyTls::new(f)));
     let state = Arc::new(State {
+        proxy,
         cfg,
         options,
         upstream,
@@ -551,20 +586,10 @@ pub async fn serve(
         let state = state.clone();
         let watcher = graceful.watcher();
         tokio::spawn(async move {
-            let service = service_fn(move |req| {
-                let state = state.clone();
-                async move {
-                    let entered = state.in_flight.enter();
-                    let resp = handle(req, &state).await;
-                    Ok::<_, Infallible>(resp.map(|inner| {
-                        Tracked {
-                            inner,
-                            _entered: entered,
-                        }
-                        .boxed()
-                    }))
-                }
-            });
+            if state.proxy.is_some() && proxy::is_connect(&stream).await {
+                return proxy::serve_connect(stream, state, watcher).await;
+            }
+            let service = service(state, false);
             let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
             // The timer lets hyper drop a connection whose request headers never finish.
             builder.http1().timer(TokioTimer::new());
@@ -585,7 +610,15 @@ pub async fn serve(
         ));
     }
     match leave {
-        Leave::Upgrade => state.events.log("left for the new program"),
+        Leave::Upgrade => {
+            state.events.log("left for the new program");
+            let lifecycle = state.options.lifecycle.clone();
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || lifecycle.replaced()).await {
+                state
+                    .events
+                    .log(&format!("starting the new program failed: {e:#}"));
+            }
+        }
         Leave::Idle => {
             state.events.log(&format!(
                 "the app account is off and no request came for {} s; left",
@@ -604,6 +637,37 @@ pub async fn serve(
         }
     }
     Ok(())
+}
+
+/// What serves the requests of one connection: `proxied` for a connection a session opened
+/// through the relay as its HTTPS proxy, to `api.anthropic.com`.
+fn service(
+    state: Arc<State>,
+    proxied: bool,
+) -> impl hyper::service::Service<
+    Request<Incoming>,
+    Response = Response<RelayBody>,
+    Error = Infallible,
+    Future: Send,
+> + Clone {
+    service_fn(move |req| {
+        let state = state.clone();
+        async move {
+            let entered = state.in_flight.enter();
+            let resp = if proxied {
+                handle_proxied(req, &state).await
+            } else {
+                handle(req, &state).await
+            };
+            Ok::<_, Infallible>(resp.map(|inner| {
+                Tracked {
+                    inner,
+                    _entered: entered,
+                }
+                .boxed()
+            }))
+        }
+    })
 }
 
 /// `serve` on a runtime of its own, for `cc-rotate-ctl relay run`: returns when the relay leaves.
@@ -916,9 +980,101 @@ async fn handle(req: Request<Incoming>, st: &State) -> Response<RelayBody> {
         Route::Pass { path } => (false, path),
     };
     // Only a request with the relay's secret keeps an idle relay from leaving.
-    if let Ok(mut last) = st.last_request.lock() {
-        *last = tokio::time::Instant::now();
+    st.touch();
+    forward(req, st, model, path).await
+}
+
+/// A request a session sent to `api.anthropic.com` through the relay as its HTTPS proxy
+/// (`relay_proto::proxy_route`); its connection already showed the relay's secret.
+async fn handle_proxied(req: Request<Incoming>, st: &State) -> Response<RelayBody> {
+    let route = match req.uri().path_and_query() {
+        Some(target) => relay_proto::proxy_route(
+            req.method().as_str(),
+            target.as_str(),
+            host_of(&req),
+            req.headers()
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+        ),
+        None => Route::Refuse,
+    };
+    st.touch();
+    match route {
+        Route::Refuse | Route::Version => {
+            st.events.log("proxy: refused 404");
+            bare(StatusCode::NOT_FOUND)
+        }
+        Route::Model { path } => {
+            // With the app account off the relay only forwards: the session's own login is the
+            // desktop app's, which need not be the account in use.
+            let lifecycle = st.options.lifecycle.clone();
+            let on = tokio::task::spawn_blocking(move || lifecycle.mode_on())
+                .await
+                .unwrap_or(false);
+            forward(req, st, on, path).await
+        }
+        Route::Pass { path } if req.headers().contains_key(header::UPGRADE) => {
+            switch_protocols(req, st, path).await
+        }
+        Route::Pass { path } => forward(req, st, false, path).await,
     }
+}
+
+/// Pass on a request that asks to switch protocols (a WebSocket), and once Anthropic agrees,
+/// copy bytes both ways until either side closes. Its headers go on as they are.
+async fn switch_protocols(
+    mut req: Request<Incoming>,
+    st: &State,
+    path: String,
+) -> Response<RelayBody> {
+    let Some(uri) = st.upstream.uri(&path) else {
+        return bare(StatusCode::NOT_FOUND);
+    };
+    let session_side = hyper::upgrade::on(&mut req);
+    let (parts, _) = req.into_parts();
+    let mut out = Request::new(Full::new(Bytes::new()));
+    *out.method_mut() = parts.method.clone();
+    *out.uri_mut() = uri;
+    for (name, value) in &parts.headers {
+        if name != header::HOST && name != header::CONTENT_LENGTH {
+            out.headers_mut().append(name.clone(), value.clone());
+        }
+    }
+    let mut resp = match st.upstream.upgrades.request(out).await {
+        Ok(r) => r,
+        Err(_) => {
+            st.events.log("proxy: upgrade 502 upstream");
+            return bare(StatusCode::BAD_GATEWAY);
+        }
+    };
+    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let (rparts, rbody) = resp.into_parts();
+        return respond(rparts, rbody, false);
+    }
+    let upstream_side = hyper::upgrade::on(&mut resp);
+    let mut back = bare(StatusCode::SWITCHING_PROTOCOLS);
+    for (name, value) in resp.headers() {
+        if name != header::CONTENT_LENGTH {
+            back.headers_mut().append(name.clone(), value.clone());
+        }
+    }
+    tokio::spawn(async move {
+        if let (Ok(session), Ok(upstream)) = tokio::join!(session_side, upstream_side) {
+            let (mut session, mut upstream) = (TokioIo::new(session), TokioIo::new(upstream));
+            let _ = tokio::io::copy_bidirectional(&mut session, &mut upstream).await;
+        }
+    });
+    back
+}
+
+/// Send a request on to Anthropic and its response back: a `model` request with the login of
+/// the pool account in use, any other with the caller's own headers. `path` starts with `/`.
+async fn forward(
+    req: Request<Incoming>,
+    st: &State,
+    model: bool,
+    path: String,
+) -> Response<RelayBody> {
     let (parts, body) = req.into_parts();
     let method = parts.method.clone();
     let bare_path = path.split('?').next().unwrap_or("").to_string();

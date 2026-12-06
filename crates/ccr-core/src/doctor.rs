@@ -116,14 +116,30 @@ pub fn run(store: &Store, paths: &Paths) -> Vec<Check> {
         .on()
         .then(|| sessions_since_setup(paths, &setup))
         .flatten();
-    checks.push(desktop_check(
-        &setup,
-        std::fs::read_to_string(paths.settings_file())
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .is_some_and(|s| crate::setup::stop_hook_present(&s)),
-        ran.as_ref(),
-    ));
+    // An app that ignores the launcher is put on the pool through the local proxy instead.
+    let app_settings = match std::env::var_os("CC_ROTATE_APP_PROFILE").filter(|v| !v.is_empty()) {
+        Some(dir) => Some(std::path::PathBuf::from(dir).join("settings.json")),
+        None => (!paths.home.as_os_str().is_empty())
+            .then(|| crate::desktop_proxy::app_settings_file(&paths.home)),
+    };
+    let proxy =
+        app_settings.map(|settings| crate::desktop_proxy::read_state(&settings, &paths.data_dir));
+    let app_account = crate::relay::home(store).ok().flatten().is_some();
+    if let Some(line) = proxy
+        .as_ref()
+        .and_then(|p| desktop_proxy_check(p, app_account))
+    {
+        checks.push(line);
+    } else {
+        checks.push(desktop_check(
+            &setup,
+            std::fs::read_to_string(paths.settings_file())
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .is_some_and(|s| crate::setup::stop_hook_present(&s)),
+            ran.as_ref(),
+        ));
+    }
 
     checks.push(relay_check(
         store,
@@ -695,6 +711,31 @@ fn sessions_since_setup(
     ))
 }
 
+/// The desktop app's Code sessions when the app's profile names a cc-rotate proxy (spec section
+/// 24.7): `None` when it names none, and the launcher decides (`desktop_check`).
+fn desktop_proxy_check(proxy: &crate::desktop_proxy::State, app_account: bool) -> Option<Check> {
+    use crate::desktop_proxy::State;
+    let name = "Desktop app";
+    match proxy {
+        State::On if app_account => Some(check(
+            name,
+            Status::Ok,
+            "the desktop app's Code sessions send their model requests through the local proxy, on the pool account in use (sessions started since `cc-rotate-ctl desktop --proxy on`)",
+        )),
+        State::On => Some(check(
+            name,
+            Status::Fail,
+            "the desktop app's profile sends its sessions through the local proxy, but the app account is off: the proxy only forwards, and once it has left every session there gets connection errors. Run `cc-rotate-ctl app-account <the account the app is signed in to>`, or `cc-rotate-ctl desktop --proxy off`.",
+        )),
+        State::Stale => Some(check(
+            name,
+            Status::Fail,
+            "the desktop app's profile names a cc-rotate proxy that is not this one (another port, secret or certificate), so its sessions get connection errors. Run `cc-rotate-ctl desktop --proxy on` to set it again, or `cc-rotate-ctl desktop --proxy off`.",
+        )),
+        State::Off | State::Foreign(_) | State::Unreadable(_) => None,
+    }
+}
+
 /// The desktop app's Code sessions (spec section 24.3). `ran` is where the app ran them since
 /// the launcher was set up, when that is known.
 fn desktop_check(
@@ -729,7 +770,7 @@ fn desktop_check(
                 name,
                 Status::Fail,
                 format!(
-                    "cc-rotate's launcher is set up, but the desktop app ignores it: since then it ran {} Code {sessions} on its own account{latest}, and none on the pool after that, so they don't rotate and report no usage. Some versions of the app start sessions through a launcher only in some cases (seen with 18.35363 on Windows, signed in to claude.ai). If you set this up just now, quit and reopen the app, then start a session.",
+                    "cc-rotate's launcher is set up, but the desktop app ignores it: since then it ran {} Code {sessions} on its own account{latest}, and none on the pool after that, so they don't rotate and report no usage. Some versions of the app start sessions through a launcher only in some cases (seen with 18.35363 on Windows, signed in to claude.ai). If you set this up just now, quit and reopen the app, then start a session. Otherwise `cc-rotate-ctl desktop --proxy on` puts them on the pool through the local proxy instead.",
                     ran.outside
                 ),
             )
@@ -1210,6 +1251,27 @@ mod tests {
         assert_eq!(off.status, Status::Ok);
         assert!(off.detail.contains("app's account"), "{}", off.detail);
         assert_eq!(status(&setup(Policy::On, Launcher::Ours), true), Status::Ok);
+        // A profile that names the local proxy decides the line, whatever the launcher does.
+        use crate::desktop_proxy::State;
+        let via_proxy = desktop_proxy_check(&State::On, true).unwrap();
+        assert_eq!(via_proxy.status, Status::Ok);
+        assert!(via_proxy.detail.contains("through the local proxy"));
+        assert_eq!(
+            desktop_proxy_check(&State::On, false).unwrap().status,
+            Status::Fail
+        );
+        assert_eq!(
+            desktop_proxy_check(&State::Stale, true).unwrap().status,
+            Status::Fail
+        );
+        assert!(desktop_proxy_check(&State::Off, true).is_none());
+        assert!(desktop_proxy_check(&State::Foreign("HTTPS_PROXY".into()), true).is_none());
+        assert!(
+            line.detail.contains("desktop --proxy on"),
+            "{}",
+            line.detail
+        );
+
         let no_hook = desktop_check(&setup(Policy::On, Launcher::Ours), false, None);
         assert_eq!(no_hook.status, Status::Warn);
         assert!(

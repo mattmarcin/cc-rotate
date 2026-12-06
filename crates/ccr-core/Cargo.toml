@@ -16,6 +16,7 @@ dunce = "1.0.5"
 filetime = "0.2.29"
 getrandom = "0.3.4"
 hex = "0.4.3"
+rcgen = { version = "0.14.11", default-features = false, features = ["ring", "pem"] }
 regex = "1.13.1"
 rusqlite = { version = "0.41.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }

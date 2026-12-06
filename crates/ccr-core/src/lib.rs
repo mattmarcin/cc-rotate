@@ -8,6 +8,7 @@ pub mod budget;
 pub mod credfile;
 pub mod credstore;
 pub mod desktop;
+pub mod desktop_proxy;
 pub mod doctor;
 pub mod extra_usage;
 pub mod forecast;

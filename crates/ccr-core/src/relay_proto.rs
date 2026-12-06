@@ -71,6 +71,108 @@ pub fn route(
     }
 }
 
+/// The host the local proxy answers for itself when a session uses it as its proxy
+/// (`desktop_proxy`): every other host is tunnelled, unread.
+pub const PROXY_HOST: &str = "api.anthropic.com";
+
+/// The host and port a `CONNECT` request names: `host:port`, the host a name or an IPv4 address.
+pub fn connect_target(target: &str) -> Option<(&str, u16)> {
+    let (host, port) = target.rsplit_once(':')?;
+    let ok = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    let port = port.parse::<u16>().ok().filter(|p| *p != 0)?;
+    ok.then_some((host, port))
+}
+
+/// Whether the proxy answers a `CONNECT` to this host and port itself, with its own certificate.
+pub fn intercepts(host: &str, port: u16) -> bool {
+    port == 443 && host.eq_ignore_ascii_case(PROXY_HOST)
+}
+
+/// Base64, standard alphabet with padding.
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(ABC[((n >> shift) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Whether a `Proxy-Authorization` header carries the relay's secret as the password of user
+/// `user`: `Basic base64(<user>:<secret>)`. Without it, any program on this computer could send
+/// requests on the pool's logins.
+pub fn proxy_authorized(header: Option<&str>, user: &str, cfg: &RelayConfig) -> bool {
+    if cfg.secret.len() < 32 {
+        return false;
+    }
+    let Some((scheme, value)) = header.map(str::trim).and_then(|h| h.split_once(' ')) else {
+        return false;
+    };
+    let expected = base64(format!("{user}:{}", cfg.secret).as_bytes());
+    scheme.eq_ignore_ascii_case("basic") && ct_eq(value.trim().as_bytes(), expected.as_bytes())
+}
+
+/// The `Proxy-Authorization` header `proxy_authorized` accepts.
+pub fn proxy_authorization(user: &str, cfg: &RelayConfig) -> String {
+    format!(
+        "Basic {}",
+        base64(format!("{user}:{}", cfg.secret).as_bytes())
+    )
+}
+
+/// Where a Claude Code session runs, from its `User-Agent`: `claude-cli/<version> (external,
+/// <entrypoint>, ...)`.
+pub fn entrypoint(user_agent: Option<&str>) -> Option<&str> {
+    let rest = user_agent?.trim().strip_prefix("claude-cli/")?;
+    let inside = rest.split_once('(')?.1.split_once(')')?.0;
+    inside.split(',').nth(1).map(str::trim)
+}
+
+/// Decides what to do with a request that came through the proxy's own certificate, so one a
+/// session meant for `api.anthropic.com`.
+///
+/// Only a model request of a session the Claude desktop app started gets a pool login: any
+/// other Claude Code in the same profile (a terminal session, `claude -p`) runs on its own
+/// stored login, which need not be the app account's, and is passed on as it is.
+pub fn proxy_route(
+    method: &str,
+    path_and_query: &str,
+    host: Option<&str>,
+    user_agent: Option<&str>,
+) -> Route {
+    let host_ok = host.is_some_and(|h| {
+        h.eq_ignore_ascii_case(PROXY_HOST)
+            || h.strip_suffix(":443")
+                .is_some_and(|h| h.eq_ignore_ascii_case(PROXY_HOST))
+    });
+    if !host_ok || !path_and_query.starts_with('/') || matches!(method, "CONNECT" | "TRACE") {
+        return Route::Refuse;
+    }
+    let path = path_and_query.to_string();
+    let bare = path.split('?').next().unwrap_or("");
+    if method == "POST"
+        && matches!(bare, "/v1/messages" | "/v1/messages/count_tokens")
+        && entrypoint(user_agent) == Some("claude-desktop")
+    {
+        Route::Model { path }
+    } else {
+        Route::Pass { path }
+    }
+}
+
 const HOP_BY_HOP: [&str; 8] = [
     "connection",
     "keep-alive",
@@ -476,5 +578,114 @@ mod tests {
         assert!(!counts("curl/8.7.1"));
         assert!(!counts("claude-cli/2.1.325"));
         assert!(!status_line_counts_cost(None));
+    }
+
+    #[test]
+    fn connect_targets() {
+        assert_eq!(
+            connect_target("api.anthropic.com:443"),
+            Some(("api.anthropic.com", 443))
+        );
+        assert_eq!(connect_target("10.0.0.1:8080"), Some(("10.0.0.1", 8080)));
+        for bad in [
+            "api.anthropic.com",
+            ":443",
+            "a b:443",
+            "host:0",
+            "host:70000",
+            "[::1]:443",
+            "h/x:443",
+        ] {
+            assert_eq!(connect_target(bad), None, "{bad}");
+        }
+        assert!(intercepts("api.anthropic.com", 443));
+        assert!(intercepts("API.Anthropic.com", 443));
+        assert!(!intercepts("api.anthropic.com", 8443));
+        assert!(!intercepts("claude.ai", 443));
+        assert!(!intercepts("xapi.anthropic.com", 443));
+    }
+
+    #[test]
+    fn proxy_password_is_the_secret() {
+        let cfg = RelayConfig {
+            port: 1,
+            secret: "s".repeat(64),
+        };
+        let basic = |secret: &str| format!("Basic {}", base64(format!("ccr:{secret}").as_bytes()));
+        let good = basic(&"s".repeat(64));
+        assert!(proxy_authorized(Some(&good), "ccr", &cfg));
+        assert!(proxy_authorized(
+            Some(&good.replace("Basic", "basic")),
+            "ccr",
+            &cfg
+        ));
+        assert!(!proxy_authorized(None, "ccr", &cfg));
+        assert!(!proxy_authorized(Some("Basic"), "ccr", &cfg));
+        assert!(!proxy_authorized(Some(&good), "other", &cfg));
+        assert!(!proxy_authorized(
+            Some(&good.replace("Basic", "Bearer")),
+            "ccr",
+            &cfg
+        ));
+        assert!(!proxy_authorized(
+            Some(&basic(&"t".repeat(64))),
+            "ccr",
+            &cfg
+        ));
+        let short = RelayConfig {
+            port: 1,
+            secret: "s".into(),
+        };
+        assert!(!proxy_authorized(Some(&basic("s")), "ccr", &short));
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn proxy_sends_only_desktop_model_requests_to_the_pool() {
+        let desktop = Some("claude-cli/2.1.335 (external, claude-desktop)");
+        let cli = Some("claude-cli/2.1.335 (external, cli)");
+        let host = Some("api.anthropic.com");
+        let model = |path: &str| Route::Model { path: path.into() };
+        let pass = |path: &str| Route::Pass { path: path.into() };
+        assert_eq!(
+            proxy_route("POST", "/v1/messages?beta=true", host, desktop),
+            model("/v1/messages?beta=true")
+        );
+        assert_eq!(
+            proxy_route(
+                "POST",
+                "/v1/messages/count_tokens",
+                Some("api.anthropic.com:443"),
+                desktop
+            ),
+            model("/v1/messages/count_tokens")
+        );
+        assert_eq!(
+            proxy_route("POST", "/v1/messages", host, cli),
+            pass("/v1/messages")
+        );
+        assert_eq!(
+            proxy_route("POST", "/v1/messages", host, None),
+            pass("/v1/messages")
+        );
+        assert_eq!(
+            proxy_route("DELETE", "/api/x", host, desktop),
+            pass("/api/x")
+        );
+        assert_eq!(
+            proxy_route("GET", "/v1/messages", Some("claude.ai"), desktop),
+            Route::Refuse
+        );
+        assert_eq!(proxy_route("GET", "/x", None, desktop), Route::Refuse);
+        assert_eq!(proxy_route("TRACE", "/x", host, desktop), Route::Refuse);
+        assert_eq!(
+            proxy_route("GET", "http://api.anthropic.com/x", host, desktop),
+            Route::Refuse
+        );
+        assert_eq!(entrypoint(desktop), Some("claude-desktop"));
+        assert_eq!(entrypoint(Some("curl/8")), None);
     }
 }

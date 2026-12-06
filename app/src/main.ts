@@ -19,6 +19,7 @@ import {
   type WeeklyLimit,
   type WeeklyLimitSetting,
   type WindowUsage,
+  type DesktopProxy,
 } from "./api";
 import { colorFor, usd } from "./chart";
 import { h, replace, type Child } from "./dom";
@@ -1235,6 +1236,28 @@ function loadProjectTable() {
     .catch((e) => read === projectReads && replace(projectTable, h("h2", null, "By folder"), h("p", { class: "muted" }, `Couldn't read project usage: ${e}`)));
 }
 
+/** What the Settings page says under the desktop proxy's box, and whether it is a warning. */
+function desktopProxyHint(p: DesktopProxy): [string, boolean] {
+  switch (p.state) {
+    case "on":
+      return p.app_account
+        ? [`On. Code sessions you start in the Claude app send their model requests on the pool account in use; everything else stays on the app account (${p.app_account}). While this is on, every Claude Code session in ${folderOf(p.settings)} needs cc-rotate's local proxy.`, false]
+        : [`On, but the app account is off, so sessions stay on the app's own account and fail once the local proxy stops. Turn this off, or run cc-rotate-ctl app-account <account>.`, true];
+    case "stale":
+      return [`${p.settings} names a cc-rotate proxy that is not this one, so sessions there get connection errors. Turn this off and on again to set it.`, true];
+    case "foreign":
+      return [`${p.settings} already sets a proxy or certificate that isn't cc-rotate's (${p.detail ?? "another program's"}), and cc-rotate won't replace it.`, true];
+    case "unreadable":
+      return [`Couldn't read ${p.settings}: ${p.detail ?? "it is not a settings file"}.`, true];
+    case "off":
+      return p.app_account
+        ? [`For a Claude app that starts its Code sessions on its own login. Adds a proxy and a certificate for api.anthropic.com to ${p.settings}; sessions started afterwards rotate over the pool while acting as ${p.app_account}.`, false]
+        : ["Needs the app account. Run cc-rotate-ctl app-account <the account the Claude app is signed in to> first.", false];
+  }
+}
+
+const folderOf = (file: string) => file.replace(/[\\/][^\\/]*$/, "");
+
 function buildSettings(snap: Snapshot): HTMLElement {
   const checks = h("ul", { class: "checks" }, h("li", { class: "muted" }, "Running checks…"));
   const info = h("dl", { class: "facts" });
@@ -1261,6 +1284,39 @@ function buildSettings(snap: Snapshot): HTMLElement {
       .then(() => say(autostart.checked ? "cc-rotate will start when you sign in" : "cc-rotate won't start when you sign in"))
       .catch((e) => say(String(e), "error")),
   );
+  // The local proxy for the Claude desktop app's Code sessions (`cc-rotate-ctl desktop --proxy`).
+  const proxy = h("input", { type: "checkbox", id: "desktop-proxy", disabled: true });
+  const proxyHint = h("small", { class: "muted" }, "Checking…");
+  const showProxy = (p: DesktopProxy) => {
+    proxy.checked = p.state === "on" || p.state === "stale";
+    proxy.disabled = p.state === "foreign" || p.state === "unreadable" || (p.state === "off" && !p.app_account);
+    const [text, warn] = desktopProxyHint(p);
+    proxyHint.className = warn ? "warn" : "muted";
+    proxyHint.textContent = text;
+  };
+  const readProxy = () =>
+    api
+      .desktopProxy()
+      .then(showProxy)
+      .catch((e) => ((proxy.disabled = true), (proxyHint.textContent = `Couldn't read it: ${e}`)));
+  readProxy();
+  proxy.addEventListener("change", () => {
+    const on = proxy.checked;
+    proxy.disabled = true;
+    api
+      .setDesktopProxy(on)
+      .then((p) => {
+        showProxy(p);
+        say(on ? "New Code sessions in the Claude app run on the pool" : "New Code sessions in the Claude app run on the app's own account");
+        runChecks();
+      })
+      .catch((e) => (say(String(e), "error"), readProxy()));
+  });
+  const runChecks = () =>
+    api
+      .doctor()
+      .then((results) => replace(checks, results.map((c) => h("li", { class: c.status }, h("strong", null, c.name), h("span", null, c.detail)))))
+      .catch(() => {});
   Promise.all([api.doctor().catch(() => []), api.appInfo().catch(() => null)]).then(([results, about]) => {
     replace(checks, results.map((c) => h("li", { class: c.status }, h("strong", null, c.name), h("span", null, c.detail))));
     if (about) {
@@ -1319,6 +1375,12 @@ function buildSettings(snap: Snapshot): HTMLElement {
       ),
     ),
     h("section", { class: "card" }, h("h2", null, "General"), h("label", { class: "check", for: "autostart" }, autostart, "Start cc-rotate when I sign in")),
+    h(
+      "section",
+      { class: "card" },
+      h("h2", null, "Claude desktop app"),
+      h("div", { class: "check-field" }, h("label", { class: "check", for: "desktop-proxy" }, proxy, "Run the Claude app's Code sessions on the pool, through the local proxy"), proxyHint),
+    ),
     h("section", { class: "card" }, h("h2", null, "Health"), checks),
     h("section", { class: "card" }, h("h2", null, "About"), info),
   );

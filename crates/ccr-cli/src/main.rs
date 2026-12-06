@@ -38,6 +38,13 @@ struct Cli {
     command: Command,
 }
 
+/// `on` or `off`, as an option's value.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Show every account, its usage, and the pool state.
@@ -226,6 +233,10 @@ enum Command {
         /// Print the macOS configuration profile that turns on the app's launcher policy.
         #[arg(long)]
         mobileconfig: bool,
+        /// Send the desktop app's Code sessions through the local proxy (`on`), for an app that
+        /// ignores the launcher, or stop doing so (`off`). Needs the app account.
+        #[arg(long, value_name = "on|off", conflicts_with = "mobileconfig")]
+        proxy: Option<OnOff>,
     },
     /// Check cc-rotate's data, the profile and Claude Code.
     Doctor {
@@ -357,19 +368,27 @@ fn run(cli: Cli) -> Result<ExitCode> {
             force,
         } => uninstall::run(cli.profile, dry_run, yes, force),
         // Reads system settings only.
-        Command::Desktop { mobileconfig: true } => {
+        Command::Desktop {
+            mobileconfig: true, ..
+        } => {
             print!("{}", ccr_core::desktop::mobileconfig());
             Ok(ExitCode::SUCCESS)
         }
+        // Writes the app profile's settings; reads the store only for the app account.
+        Command::Desktop {
+            proxy: Some(turn), ..
+        } => desktop_proxy(turn),
         // Reads system settings, and the store only for the app account.
         Command::Desktop {
             mobileconfig: false,
+            proxy: None,
         } => {
             let setup = ccr_core::desktop::read_setup();
             let home = relay_home_label();
+            let proxy = desktop_proxy_state();
             print!(
                 "{}",
-                format::desktop(&setup, &dunce_exe()?, home.as_deref())
+                format::desktop(&setup, &dunce_exe()?, home.as_deref(), proxy.as_ref())
             );
             Ok(ExitCode::SUCCESS)
         }
@@ -769,6 +788,14 @@ fn dispatch(
             account: Some(off), ..
         } if off == "off" => {
             ccr_core::relay::turn_off(store, paths)?;
+            // Desktop sessions sent through the local proxy would lose it when it leaves.
+            let settings = ccr_core::desktop_proxy::default_app_settings_file()?;
+            if ccr_core::desktop_proxy::turn_off_if_ours(&settings, &paths.data_dir)? {
+                println!(
+                    "Took the local proxy out of {}: new desktop sessions run on the app's own account again.",
+                    settings.display()
+                );
+            }
             println!(
                 "The app account is off. New sessions start without the local proxy; it serves the sessions started while the app account was on until it has had no request for an hour, then removes itself."
             );
@@ -920,6 +947,8 @@ fn relay_ready(
             lifecycle: Arc::new(RelayLifecycle {
                 paths: paths.clone(),
             }),
+            // Answers `CONNECT` once `desktop --proxy on` has made the certificate.
+            proxy: Some(ccr_core::desktop_proxy::files(&paths.data_dir)),
             ..ccr_relay::Options::default()
         };
         ccr_relay::run_blocking(
@@ -970,6 +999,72 @@ impl ccr_relay::Lifecycle for RelayLifecycle {
         let data_dir = std::env::var("CC_ROTATE_DATA_DIR").ok();
         ccr_core::relay_service::retire(&service, &self.paths.relay_config(), data_dir.as_deref())
     }
+
+    fn replaced(&self) -> Result<()> {
+        // launchd and systemd start the new program themselves; the Windows task does not after
+        // a clean exit, and desktop sessions on the proxy have no launcher that would.
+        if cfg!(windows) && self.mode_on() {
+            ccr_core::relay::spawn_relay()?;
+        }
+        Ok(())
+    }
+}
+
+/// What the app profile's settings say about the local proxy, for `desktop`: `None` without a
+/// home or data folder.
+fn desktop_proxy_state() -> Option<ccr_core::desktop_proxy::State> {
+    let settings = ccr_core::desktop_proxy::default_app_settings_file().ok()?;
+    let data = Paths::default_data_dir().ok()?;
+    Some(ccr_core::desktop_proxy::read_state(&settings, &data))
+}
+
+/// `cc-rotate-ctl desktop --proxy on|off` (spec 24.7).
+fn desktop_proxy(turn: OnOff) -> Result<ExitCode> {
+    use ccr_core::desktop_proxy;
+    let settings = desktop_proxy::default_app_settings_file()?;
+    if matches!(turn, OnOff::Off) {
+        if desktop_proxy::turn_off(&settings)? {
+            println!(
+                "Took the local proxy out of {}. Desktop sessions started from now on run on the app's own account.",
+                settings.display()
+            );
+            println!(
+                "Sessions started while it was on keep using the local proxy until you restart them."
+            );
+        } else {
+            println!(
+                "{} names no cc-rotate proxy; nothing to do.",
+                settings.display()
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let data = Paths::default_data_dir()?;
+    let Some(cfg) = ccr_core::relay::launch_config(&data)? else {
+        eprintln!(
+            "The local proxy for desktop sessions needs the app account. Run `cc-rotate-ctl app-account <the account the Claude app is signed in to>` first."
+        );
+        return Ok(ExitCode::FAILURE);
+    };
+    desktop_proxy::turn_on(&settings, &data, &cfg)?;
+    ccr_core::relay::ensure_running("desktop --proxy on", &cfg);
+    let files = desktop_proxy::files(&data);
+    println!(
+        "Desktop sessions started from now on go through the local proxy on 127.0.0.1:{}: their model requests use the pool account in use, everything else stays on the app's account.",
+        cfg.port
+    );
+    println!(
+        "Set in {}: {} and {} ({}).",
+        settings.display(),
+        desktop_proxy::ENV_PROXY,
+        desktop_proxy::ENV_CA,
+        files.ca.display()
+    );
+    println!(
+        "Start a new Code session in the Claude app to use it; running ones stay as they are. `cc-rotate-ctl doctor` shows whether the local proxy answers: while it does not, every Claude Code session in that profile gets connection errors."
+    );
+    println!("To undo: `cc-rotate-ctl desktop --proxy off`.");
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The home account's label while relay mode is on, for `desktop`, which otherwise reads system
