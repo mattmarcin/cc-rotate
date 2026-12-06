@@ -7,6 +7,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// What the app sets in launcher mode, or could set, that would keep a session off the
 /// profile's login (F28) or switch off artifacts and fast mode (F29).
@@ -348,6 +349,95 @@ fn started_by_the_app(path: &Path) -> bool {
             return text[at..].starts_with("\"entrypoint\":\"claude-desktop\"");
         }
     }
+}
+
+/// Where the desktop app ran its Code sessions, as their transcripts tell it (spec F38).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WhereSessionsRan {
+    /// Sessions the app started that wrote their transcripts in its own profile, outside the
+    /// pool.
+    pub outside: usize,
+    /// When the latest of them last wrote.
+    pub latest_outside: Option<SystemTime>,
+    /// When the latest session the app started on the pool last wrote.
+    pub latest_pool: Option<SystemTime>,
+}
+
+impl WhereSessionsRan {
+    /// The app ran a session outside the pool after the latest one on it: it starts sessions
+    /// without the launcher.
+    pub fn launcher_ignored(&self) -> bool {
+        match (self.latest_outside, self.latest_pool) {
+            (Some(outside), Some(pool)) => outside > pool,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+}
+
+/// Where the app ran the Code sessions it started that wrote their transcripts at or after
+/// `since` (when the launcher was set up).
+///
+/// A session the app starts through cc-rotate's launcher writes its transcript in the pool
+/// profile, and `link_app_transcripts` links it into the app's profile; one the app resumes from
+/// its own profile is brought onto the pool first (`adopt_app_transcript`). So a transcript the
+/// app started that is in its profile and not in the pool belongs to a session the app ran
+/// without the launcher: on its own account, out of the rotation's reach, with no usage reading.
+pub fn where_sessions_ran(
+    rotate_profile: &Path,
+    app_profile: &Path,
+    since: SystemTime,
+) -> WhereSessionsRan {
+    let mut ran = WhereSessionsRan::default();
+    if same_profile(rotate_profile, app_profile) {
+        return ran;
+    }
+    ran.latest_pool = app_transcripts_since(rotate_profile, since)
+        .into_iter()
+        .map(|(_, written)| written)
+        .max();
+    for (path, written) in app_transcripts_since(app_profile, since) {
+        let in_pool = path
+            .strip_prefix(app_profile)
+            .is_ok_and(|rel| rotate_profile.join(rel).exists());
+        if !in_pool {
+            ran.outside += 1;
+            ran.latest_outside = ran.latest_outside.max(Some(written));
+        }
+    }
+    ran
+}
+
+/// The transcripts in `profile` of sessions the app started, last written at or after `since`,
+/// with when that was.
+fn app_transcripts_since(profile: &Path, since: SystemTime) -> Vec<(PathBuf, SystemTime)> {
+    let mut found = Vec::new();
+    let Ok(folders) = std::fs::read_dir(profile.join("projects")) else {
+        return found;
+    };
+    for folder in folders.flatten() {
+        let Ok(files) = std::fs::read_dir(folder.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().is_none_or(|e| e != "jsonl") {
+                continue;
+            }
+            // The time first: it is cheap, and most transcripts are older.
+            let written = file
+                .metadata()
+                .ok()
+                .filter(|m| m.is_file())
+                .and_then(|m| m.modified().ok());
+            if let Some(written) = written.filter(|w| *w >= since)
+                && started_by_the_app(&path)
+            {
+                found.push((path, written));
+            }
+        }
+    }
+    found
 }
 
 // ---- Turning it on and off (spec section 24.2) ------------------------------------------------
@@ -1709,5 +1799,83 @@ mod link_tests {
             app_profile(|_| Some(OsString::from("/elsewhere")), home),
             PathBuf::from("/elsewhere")
         );
+    }
+
+    /// A transcript at `profile`, last written `secs` after the epoch.
+    fn transcript_at(profile: &Path, id: &str, first_line: &str, secs: u64) -> PathBuf {
+        let file = pool_transcript(profile, id, first_line);
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .and_then(|f| f.set_modified(at))
+            .unwrap();
+        file
+    }
+
+    const SINCE: u64 = 1_000_000;
+    fn since() -> SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(SINCE)
+    }
+
+    #[test]
+    fn sessions_the_app_ran_in_its_own_profile_show_the_launcher_ignored() {
+        let root = tempfile::tempdir().unwrap();
+        let (rotate, app) = (root.path().join("rotate"), root.path().join("app"));
+        // Before the launcher was set up: not counted.
+        transcript_at(&app, "old", DESKTOP_LINE, SINCE - 10);
+        // Started from a shell in the app's profile: not the app's.
+        let cli = r#"{"type":"user","entrypoint":"cli","sessionId":"x","message":{}}"#;
+        transcript_at(&app, "shell", cli, SINCE + 50);
+        transcript_at(&app, "a", DESKTOP_LINE, SINCE + 10);
+        transcript_at(&app, "b", DESKTOP_LINE, SINCE + 20);
+
+        let ran = where_sessions_ran(&rotate, &app, since());
+
+        assert_eq!(ran.outside, 2);
+        assert_eq!(
+            ran.latest_outside,
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(SINCE + 20))
+        );
+        assert_eq!(ran.latest_pool, None);
+        assert!(ran.launcher_ignored());
+    }
+
+    #[test]
+    fn sessions_on_the_pool_show_the_launcher_works() {
+        let root = tempfile::tempdir().unwrap();
+        let (rotate, app) = (root.path().join("rotate"), root.path().join("app"));
+        // A pool session, linked into the app's profile as `link_app_transcripts` links it: one
+        // file, so it is not a session outside the pool.
+        transcript_at(&rotate, "pool", DESKTOP_LINE, SINCE + 30);
+        link_app_transcripts(&rotate, &app);
+
+        let ran = where_sessions_ran(&rotate, &app, since());
+        assert_eq!(ran.outside, 0);
+        assert!(ran.latest_pool.is_some());
+        assert!(!ran.launcher_ignored());
+
+        // One outside the pool before the latest on the pool (started before the app restarted
+        // with the launcher, say) does not mean the launcher is ignored now.
+        transcript_at(&app, "early", DESKTOP_LINE, SINCE + 5);
+        let ran = where_sessions_ran(&rotate, &app, since());
+        assert_eq!(ran.outside, 1);
+        assert!(!ran.launcher_ignored());
+
+        // One after it does.
+        transcript_at(&app, "late", DESKTOP_LINE, SINCE + 40);
+        assert!(where_sessions_ran(&rotate, &app, since()).launcher_ignored());
+    }
+
+    #[test]
+    fn no_sessions_since_says_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let (rotate, app) = (root.path().join("rotate"), root.path().join("app"));
+        let ran = where_sessions_ran(&rotate, &app, since());
+        assert_eq!(ran, WhereSessionsRan::default());
+        assert!(!ran.launcher_ignored());
+        // One profile for both: nothing can be told apart.
+        transcript_at(&app, "a", DESKTOP_LINE, SINCE + 10);
+        assert!(!where_sessions_ran(&app, &app, since()).launcher_ignored());
     }
 }
