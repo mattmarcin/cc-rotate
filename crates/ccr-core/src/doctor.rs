@@ -111,12 +111,18 @@ pub fn run(store: &Store, paths: &Paths) -> Vec<Check> {
     checks.push(profile_settings_check(paths));
     checks.push(environment_check(paths, |k| std::env::var(k).ok()));
     checks.push(herdr_check(paths, herdr::detect()));
+    let setup = crate::desktop::read_setup();
+    let ran = setup
+        .on()
+        .then(|| sessions_since_setup(paths, &setup))
+        .flatten();
     checks.push(desktop_check(
-        &crate::desktop::read_setup(),
+        &setup,
         std::fs::read_to_string(paths.settings_file())
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .is_some_and(|s| crate::setup::stop_hook_present(&s)),
+        ran.as_ref(),
     ));
 
     checks.push(relay_check(
@@ -671,8 +677,31 @@ fn encryption_check(store: &Store) -> Check {
     }
 }
 
-/// The desktop app's Code sessions (spec section 24.3).
-fn desktop_check(setup: &crate::desktop::Setup, stop_hook: bool) -> Check {
+/// Where the app ran its Code sessions since Claude Code's managed settings file last changed,
+/// which is when cc-rotate's launcher was set up there (spec F38). `None` when that file can't be
+/// read (the launcher is in the registry policy, say) or there is no home folder.
+fn sessions_since_setup(
+    paths: &Paths,
+    setup: &crate::desktop::Setup,
+) -> Option<crate::desktop::WhereSessionsRan> {
+    let file = crate::desktop::settings_file(setup.platform)?;
+    let since = std::fs::metadata(file).ok()?.modified().ok()?;
+    // The app's own profile: Claude Code's default, as the app leaves it.
+    let app = paths::home_dir().ok()?.join(".claude");
+    Some(crate::desktop::where_sessions_ran(
+        &paths.profile_dir,
+        &app,
+        since,
+    ))
+}
+
+/// The desktop app's Code sessions (spec section 24.3). `ran` is where the app ran them since
+/// the launcher was set up, when that is known.
+fn desktop_check(
+    setup: &crate::desktop::Setup,
+    stop_hook: bool,
+    ran: Option<&crate::desktop::WhereSessionsRan>,
+) -> Check {
     use crate::desktop::{Launcher, Platform, Policy, launcher_program};
     let name = "Desktop app";
     if setup.platform == Platform::Unsupported {
@@ -684,6 +713,27 @@ fn desktop_check(setup: &crate::desktop::Setup, stop_hook: bool) -> Check {
     }
     let fix = "Run `cc-rotate-ctl desktop` for the commands that set it up.";
     match (&setup.policy, &setup.launcher) {
+        (Policy::On, Launcher::Ours) if ran.is_some_and(|r| r.launcher_ignored()) => {
+            let ran = ran.expect("checked above");
+            let latest = ran
+                .latest_outside
+                .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+                .map(|d| format!(", the latest {}", age(d.as_millis() as i64)))
+                .unwrap_or_default();
+            let sessions = if ran.outside == 1 {
+                "session"
+            } else {
+                "sessions"
+            };
+            check(
+                name,
+                Status::Fail,
+                format!(
+                    "cc-rotate's launcher is set up, but the desktop app ignores it: since then it ran {} Code {sessions} on its own account{latest}, and none on the pool after that, so they don't rotate and report no usage. Some versions of the app start sessions through a launcher only in some cases (seen with 18.35363 on Windows, signed in to claude.ai). If you set this up just now, quit and reopen the app, then start a session.",
+                    ran.outside
+                ),
+            )
+        }
         (Policy::On, Launcher::Ours) if stop_hook => check(
             name,
             Status::Ok,
@@ -1132,14 +1182,35 @@ mod tests {
             launcher,
             launcher_foreign: false,
         };
-        let status = |s: &Setup, stop_hook: bool| desktop_check(s, stop_hook).status;
+        let status = |s: &Setup, stop_hook: bool| desktop_check(s, stop_hook, None).status;
 
-        let off = desktop_check(&setup(Policy::Off, Launcher::None), false);
+        // Set up, but the app ran its sessions outside the pool since (spec F38).
+        let now = std::time::SystemTime::now();
+        let ignored = crate::desktop::WhereSessionsRan {
+            outside: 3,
+            latest_outside: Some(now - std::time::Duration::from_secs(7200)),
+            latest_pool: None,
+        };
+        let line = desktop_check(&setup(Policy::On, Launcher::Ours), true, Some(&ignored));
+        assert_eq!(line.status, Status::Fail);
+        assert!(line.detail.contains("ignores"), "{}", line.detail);
+        assert!(line.detail.contains("3 Code sessions"), "{}", line.detail);
+        assert!(line.detail.contains("2h ago"), "{}", line.detail);
+        let works = crate::desktop::WhereSessionsRan {
+            latest_pool: Some(now),
+            ..ignored.clone()
+        };
+        assert_eq!(
+            desktop_check(&setup(Policy::On, Launcher::Ours), true, Some(&works)).status,
+            Status::Ok
+        );
+
+        let off = desktop_check(&setup(Policy::Off, Launcher::None), false, None);
         assert_eq!(off.name, "Desktop app");
         assert_eq!(off.status, Status::Ok);
         assert!(off.detail.contains("app's account"), "{}", off.detail);
         assert_eq!(status(&setup(Policy::On, Launcher::Ours), true), Status::Ok);
-        let no_hook = desktop_check(&setup(Policy::On, Launcher::Ours), false);
+        let no_hook = desktop_check(&setup(Policy::On, Launcher::Ours), false, None);
         assert_eq!(no_hook.status, Status::Warn);
         assert!(
             no_hook
