@@ -144,12 +144,23 @@ fn arguments_with_spaces_and_quotes_pass_through() {
     let profile = root.path().join("p");
     let tricky = r#"a "quoted" arg with spaces"#;
     let program: Vec<String> = if cfg!(windows) {
-        // powershell prints its argument as it received it.
+        // A script run with -File gets the arguments after it as its own; with -Command
+        // PowerShell would join them into the command text instead. It prints how many it got,
+        // then the first.
+        let script = root.path().join("args.ps1");
+        std::fs::write(
+            &script,
+            "Write-Output $args.Count\r\nWrite-Output $args[0]\r\n",
+        )
+        .unwrap();
         vec![
             "powershell.exe".into(),
             "-NoProfile".into(),
-            "-Command".into(),
-            "Write-Output $args[0]".into(),
+            "-NonInteractive".into(),
+            "-ExecutionPolicy".into(),
+            "Bypass".into(),
+            "-File".into(),
+            script.to_string_lossy().into_owned(),
             tricky.into(),
         ]
     } else {
@@ -163,9 +174,15 @@ fn arguments_with_spaces_and_quotes_pass_through() {
     };
     let out = launch(root.path(), profile.to_str().unwrap(), true, &program);
     if cfg!(windows) {
-        // PowerShell's own argument parsing drops the inner quotes; what matters is that the
-        // launcher passed one argument.
-        assert!(String::from_utf8_lossy(&out.stdout).contains("arg with spaces"));
+        // What matters is that the launcher passed one argument; how PowerShell treats the
+        // inner quotes is its own business.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+        assert_eq!(lines.first(), Some(&"1"), "{out:?}");
+        assert!(
+            lines.get(1).is_some_and(|l| l.contains("arg with spaces")),
+            "{out:?}"
+        );
     } else {
         assert_eq!(String::from_utf8_lossy(&out.stdout), tricky);
     }
