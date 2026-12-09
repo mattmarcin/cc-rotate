@@ -4,9 +4,12 @@
 use ccr_core::doctor::{self, Check};
 use ccr_core::history::{self, AccountHistory};
 use ccr_core::profiles::{self, FoundProfile};
+use ccr_core::resets;
 use ccr_core::scheduler::Reason;
 use ccr_core::snapshot::{self, ProjectUsage, Snapshot};
-use ccr_core::store::{AccountState, Event, HourlyCost, Sample, WeeklyLimitSetting, kind};
+use ccr_core::store::{
+    AccountState, Event, HourlyCost, ResetKind, Sample, WeeklyLimitSetting, kind,
+};
 use ccr_core::swap::{self, SwapOutcome, SwapRequest};
 use ccr_core::usage_check::{self, CheckOutcome, Trigger};
 use ccr_core::{Paths, Store};
@@ -247,6 +250,128 @@ pub async fn set_keep_running(id: i64, on: bool) -> CmdResult<()> {
             None,
             Some("keep_running"),
             Some(serde_json::json!({ "label": account.label, "keep_running": on })),
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// The most limit resets one Add records, so a slip of the keyboard can't fill the store.
+const MAX_HELD_RESETS: u32 = 20;
+
+/// A moment the user picked, as `resets::parse_until` reads it, that is still ahead.
+fn future_time(text: &str, now_s: i64) -> anyhow::Result<i64> {
+    let t = resets::parse_until(text, now_s)?;
+    if t <= now_s {
+        anyhow::bail!("That time has already passed. Pick a later one.");
+    }
+    Ok(t)
+}
+
+/// Record `count` limit resets of `kind` (`full`, `weekly`, `fable` or `five_hour`) that the
+/// account holds until `until` (`2026-12-15`, the end of that day, or `2026-12-15 18:00`).
+#[tauri::command]
+pub async fn add_held_resets(id: i64, kind: String, until: String, count: u32) -> CmdResult<()> {
+    blocking(move |s, _| {
+        let account = s
+            .account(id)?
+            .ok_or_else(|| anyhow::anyhow!("That account no longer exists."))?;
+        let reset_kind: ResetKind = kind.parse()?;
+        if !(1..=MAX_HELD_RESETS).contains(&count) {
+            anyhow::bail!("Give a count from 1 to {MAX_HELD_RESETS}.");
+        }
+        let now_s = ccr_core::time::now_s();
+        let valid_until = future_time(&until, now_s)?;
+        s.add_held_resets(id, reset_kind, valid_until, count as usize)?;
+        s.log_event(
+            kind::STATE,
+            Some(id),
+            None,
+            Some("held_resets"),
+            Some(serde_json::json!({
+                "label": account.label, "added": count, "reset_kind": reset_kind.as_str(),
+                "valid_until": valid_until,
+            })),
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// Forget the account's limit reset of `kind` (any kind if `None`) that expires first, after
+/// the user used it with `/limit-reset`: Claude Code uses the one that expires first.
+#[tauri::command]
+pub async fn use_held_reset(id: i64, kind: Option<String>) -> CmdResult<()> {
+    blocking(move |s, _| {
+        let account = s
+            .account(id)?
+            .ok_or_else(|| anyhow::anyhow!("That account no longer exists."))?;
+        let reset_kind: Option<ResetKind> = kind.as_deref().map(str::parse).transpose()?;
+        let Some(used) = s.remove_held_reset(id, reset_kind, ccr_core::time::now_s())? else {
+            anyhow::bail!(
+                "{} holds no {}limit reset.",
+                account.label,
+                reset_kind
+                    .map(|k| format!("{} ", k.label()))
+                    .unwrap_or_default()
+            );
+        };
+        s.log_event(
+            kind::STATE,
+            Some(id),
+            None,
+            Some("held_resets"),
+            Some(serde_json::json!({
+                "label": account.label, "used": 1, "reset_kind": used.kind.as_str(),
+                "valid_until": used.valid_until,
+            })),
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// Forget every limit reset the account holds.
+#[tauri::command]
+pub async fn clear_held_resets(id: i64) -> CmdResult<()> {
+    blocking(move |s, _| {
+        let account = s
+            .account(id)?
+            .ok_or_else(|| anyhow::anyhow!("That account no longer exists."))?;
+        let n = s.clear_held_resets(id)?;
+        if n > 0 {
+            s.log_event(
+                kind::STATE,
+                Some(id),
+                None,
+                Some("held_resets"),
+                Some(serde_json::json!({ "label": account.label, "cleared": n })),
+            )?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Use the account before every other until `until` (as `add_held_resets` reads it); `None`
+/// or an empty text puts it back in its usual place.
+#[tauri::command]
+pub async fn set_burn_first(id: i64, until: Option<String>) -> CmdResult<()> {
+    blocking(move |s, _| {
+        let account = s
+            .account(id)?
+            .ok_or_else(|| anyhow::anyhow!("That account no longer exists."))?;
+        let value = match until.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            Some(text) => Some(future_time(text, ccr_core::time::now_s())?),
+            None => None,
+        };
+        s.set_burn_first_until(id, value)?;
+        s.log_event(
+            kind::STATE,
+            Some(id),
+            None,
+            Some("burn_first"),
+            Some(serde_json::json!({ "label": account.label, "until": value })),
         )?;
         Ok(())
     })

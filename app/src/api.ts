@@ -23,6 +23,18 @@ export interface WindowUsage {
 }
 
 export type WeeklyLimit = "none" | "unknown" | "has";
+
+/** What a limit reset refills when it's used with Claude Code's `/limit-reset`. */
+export type ResetKind = "full" | "weekly" | "fable" | "five_hour";
+
+/** One limit reset an account holds, as the user recorded it. */
+export interface HeldReset {
+  id: number;
+  account_id: number;
+  kind: ResetKind;
+  /** The last moment it can be used (epoch seconds). */
+  valid_until: number;
+}
 export type WeeklyLimitSetting = "auto" | "yes" | "no";
 
 export interface SampleWindow {
@@ -87,6 +99,8 @@ export interface Account {
   use_expiring: boolean;
   /** cc-rotate starts its next 5-hour window with a short request as soon as one ends while it's not in use. */
   keep_running: boolean;
+  /** Until when (epoch seconds) the user wants it used before every other account. */
+  burn_first_until: number | null;
   added_at: number;
   last_login_at: number | null;
 }
@@ -139,7 +153,20 @@ export interface AccountView extends Account {
   rank: number | null;
   reason: string;
   /** Its weekly budget would reset unused unless it is used now. */
-  expiring: { left: number; hours_needed: number; hours_available: number; resets_at: number } | null;
+  expiring: {
+    left: number;
+    /** Limit resets planned into this week, each a week's budget more. */
+    refills: number;
+    /** When the budget left has to be spent by: the weekly reset, or the end of the first refill planned into this week. */
+    deadline: number;
+    hours_needed: number;
+    hours_available: number;
+    resets_at: number;
+  } | null;
+  /** The limit resets it holds that can still be used, the soonest to expire first. */
+  held_resets: HeldReset[];
+  /** The user wants it used before every other account now. */
+  burn_first: boolean;
 }
 
 /** A weekly window that has closed, with the highest usage recorded for it. */
@@ -351,6 +378,13 @@ export const api = {
   setWeeklyCap: (id: number, cap: number | null) => invoke<void>("set_weekly_cap", { id, cap }),
   setUseExpiring: (id: number, on: boolean) => invoke<void>("set_use_expiring", { id, on }),
   setKeepRunning: (id: number, on: boolean) => invoke<void>("set_keep_running", { id, on }),
+  /** `until` is "YYYY-MM-DD" (the end of that day) or "YYYY-MM-DD HH:MM", in local time. */
+  addHeldResets: (id: number, kind: ResetKind, until: string, count: number) => invoke<void>("add_held_resets", { id, kind, until, count }),
+  /** Forget the one of `kind` that expires first (any kind if null), after it was used. */
+  useHeldReset: (id: number, kind: ResetKind | null) => invoke<void>("use_held_reset", { id, kind }),
+  clearHeldResets: (id: number) => invoke<void>("clear_held_resets", { id }),
+  /** Use the account before every other until `until` (as `addHeldResets` takes it); null turns that off. */
+  setBurnFirst: (id: number, until: string | null) => invoke<void>("set_burn_first", { id, until }),
   doctor: () => invoke<Check[]>("doctor"),
   setSetting: (key: string, value: string | null) => invoke<void>("set_setting", { key, value }),
   appInfo: () => invoke<AppInfo>("app_info"),
