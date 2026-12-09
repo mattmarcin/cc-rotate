@@ -529,9 +529,11 @@ pub fn settings_dir(platform: Platform) -> Option<PathBuf> {
 /// Claude Code's managed settings file on this platform.
 pub fn settings_file(platform: Platform) -> Option<PathBuf> {
     let dir = settings_dir(platform)?;
+    // Joined by hand, as in `settings_dir`: `Path::join` would use the separator of the platform
+    // that builds the commands.
     Some(match platform {
         Platform::Windows => PathBuf::from(format!(r"{}\managed-settings.json", dir.display())),
-        _ => dir.join("managed-settings.json"),
+        _ => PathBuf::from(format!("{}/managed-settings.json", dir.display())),
     })
 }
 

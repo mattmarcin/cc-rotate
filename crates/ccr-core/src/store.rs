@@ -3154,10 +3154,10 @@ mod tests {
     fn a_setting_is_read_from_a_store_of_another_schema() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.db");
+        // `profile_dir` must be absolute on this platform, so not `/somewhere` on Windows.
+        let profile = dir.path().join("profile").display().to_string();
         let store = Store::open(&path).unwrap();
-        store
-            .set_setting("profile_dir", Some("/somewhere/profile"))
-            .unwrap();
+        store.set_setting("profile_dir", Some(&profile)).unwrap();
         drop(store);
         for version in [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
             let conn = Connection::open(&path).unwrap();
@@ -3167,7 +3167,7 @@ mod tests {
                 Store::read_setting_any_schema(&path, "profile_dir")
                     .unwrap()
                     .as_deref(),
-                Some("/somewhere/profile")
+                Some(profile.as_str())
             );
             assert_eq!(
                 Store::read_setting_any_schema(&path, "claude_path").unwrap(),
