@@ -11,6 +11,14 @@
 //! - how many weekly points one 5-hour point costs on the account;
 //! - how many 5-hour points an hour of use spends on the account;
 //! - how likely the user is to be working in each hour of the week.
+//!
+//! A limit reset the account holds (`store::HeldReset`) that refills its weekly limit adds a
+//! week's budget to the week it is used in. It can only be used once the weekly limit is
+//! reached, and the refill lasts only until the weekly reset, so it is planned into the
+//! current week when it has to be: it expires before the week ends, or the next week would not
+//! leave enough time before it expires to reach the limit first (`due_resets`). Then the
+//! current week's budget has to be spent by the time it expires, and the refill by the weekly
+//! reset.
 
 use std::collections::HashMap;
 
@@ -303,6 +311,11 @@ fn same_reset(a: Option<i64>, b: Option<i64>) -> bool {
 pub struct Expiring {
     /// Weekly points left before the account's weekly threshold (its cap, if lower).
     pub left: f64,
+    /// Limit resets planned into this week (`due_resets`), each a week's budget more.
+    pub refills: usize,
+    /// When the weekly budget left has to be spent by (epoch seconds): the weekly reset, or
+    /// the end of the first refill planned into this week, which needs the limit reached.
+    pub deadline: i64,
     /// Earliest elapsed hours to spend them, including waits for 5-hour windows to reset.
     pub hours_needed: f64,
     /// The working hours expected before the weekly reset.
@@ -326,10 +339,6 @@ fn spending_time(
     session_threshold: f64,
     from_s: i64,
 ) -> Option<SpendingTime> {
-    if r.weekly_per_5h <= 0.0 || r.five_per_hour <= 0.0 {
-        return None;
-    }
-    let points = left / r.weekly_per_5h;
     let current = c.five_hour();
     let reset = current.and_then(|w| w.resets_at).filter(|&t| t > from_s);
     let room = match current {
@@ -337,6 +346,21 @@ fn spending_time(
         _ => session_threshold,
     };
     let first_hours = reset.map_or(5.0, |t| (t - from_s) as f64 / 3600.0);
+    spend(left, r, session_threshold, room, first_hours)
+}
+
+/// `spending_time` from a first 5-hour window with `room` points that ends in `first_hours`.
+fn spend(
+    left: f64,
+    r: AccountRates,
+    session_threshold: f64,
+    room: f64,
+    first_hours: f64,
+) -> Option<SpendingTime> {
+    if r.weekly_per_5h <= 0.0 || r.five_per_hour <= 0.0 {
+        return None;
+    }
+    let points = left / r.weekly_per_5h;
     let first_points = room.min(r.five_per_hour * first_hours);
     let active_hours = points / r.five_per_hour;
     let elapsed_hours = if points <= first_points {
@@ -353,13 +377,48 @@ fn spending_time(
     })
 }
 
+/// When each limit reset the account holds that refills its weekly limit has to be used, for
+/// those that have to be used in its current weekly window, the soonest first (epoch seconds).
+///
+/// One that expires by the weekly reset has to. One that expires later could wait for the next
+/// week, but only if that week leaves time to reach the limit before it expires: a whole
+/// week's budget, at the account's learned pace, in `ENTER` of the working hours from the
+/// weekly reset to the expiry, and within the time itself. Otherwise it is used this week, or
+/// not at all.
+pub fn due_resets(c: &Candidate, rates: &Rates, session_threshold: f64, now_s: i64) -> Vec<i64> {
+    let Some(week) = c.weekly() else {
+        return Vec::new();
+    };
+    let Some(resets_at) = week.resets_at.filter(|&r| r > now_s) else {
+        return Vec::new();
+    };
+    let r = rates.account(c.account.id);
+    let next_week = spend(week.threshold, r, session_threshold, session_threshold, 5.0);
+    c.held_resets
+        .iter()
+        .filter(|h| h.kind.refills_weekly() && h.valid_until > now_s)
+        .map(|h| h.valid_until)
+        .filter(|&until| {
+            until <= resets_at
+                || next_week.as_ref().is_none_or(|need| {
+                    need.active_hours > ENTER * rates.working_hours(resets_at, until)
+                        || need.elapsed_hours > (until - resets_at) as f64 / 3600.0
+                })
+        })
+        .collect()
+}
+
 /// The accounts that have to be used now to spend their weekly budget before it resets, by
 /// account id.
 ///
 /// Only one account is in use at a time, so the accounts are taken in the order their weekly
 /// windows reset: an account must be used now when its active hours, together with those of
 /// every account resetting before it, take `ENTER` of the working hours it has left before its
-/// reset. An account the user excluded (`Account::use_expiring` off) is never moved ahead,
+/// reset. Limit resets planned into the week (`due_resets`, from `Candidate::held_resets`) split
+/// the account's budget into steps with their own deadlines: the budget before each refill by
+/// the time that refill expires, the last refill by the weekly reset. Each step counts like an
+/// account of its own, and the account must be used now when any step must. An account the user
+/// excluded (`Account::use_expiring` off) is never moved ahead,
 /// and its hours do not count, since its budget is not planned to be spent early.
 /// `STAY` applies instead to an account already moved ahead in this weekly window
 /// (`promoted`, weekly resets by account id): taken by a swap for its budget, or found expiring
@@ -374,61 +433,116 @@ pub fn expiring(
     session_threshold: f64,
     now_s: i64,
 ) -> HashMap<i64, Expiring> {
-    let mut spendable: Vec<(&Candidate, f64, SpendingTime, i64, i64)> = pool
-        .iter()
-        .filter(|c| {
-            c.weekly_limit == WeeklyLimit::Has
-                && c.account.use_expiring
-                && matches!(c.account.state, AccountState::Parked | AccountState::Active)
-                && !c.held_back
-        })
-        .filter_map(|c| {
-            let week = c.weekly()?;
-            let resets_at = week.resets_at.filter(|&r| r > now_s)?;
-            let left = (week.threshold - week.pct).max(0.0);
-            if left <= 0.0 {
-                return None;
-            }
-            let from = c.blocked_until().filter(|&u| u > now_s).unwrap_or(now_s);
-            if from >= resets_at {
-                return None;
-            }
-            let need = spending_time(
+    struct Step<'a> {
+        c: &'a Candidate,
+        /// Weekly points this step adds to the ones before it.
+        points: f64,
+        /// Elapsed hours to spend this step and every one before it.
+        elapsed_hours: f64,
+        from: i64,
+        deadline: i64,
+    }
+    struct Plan {
+        left: f64,
+        refills: usize,
+        deadline: i64,
+        resets_at: i64,
+        hours_needed: f64,
+    }
+    let mut plans: HashMap<i64, Plan> = HashMap::new();
+    let mut steps: Vec<Step> = Vec::new();
+    for c in pool.iter().filter(|c| {
+        c.weekly_limit == WeeklyLimit::Has
+            && c.account.use_expiring
+            && matches!(c.account.state, AccountState::Parked | AccountState::Active)
+            && !c.held_back
+    }) {
+        let Some(week) = c.weekly() else { continue };
+        let Some(resets_at) = week.resets_at.filter(|&r| r > now_s) else {
+            continue;
+        };
+        let left = (week.threshold - week.pct).max(0.0);
+        if left <= 0.0 {
+            continue;
+        }
+        let from = c.blocked_until().filter(|&u| u > now_s).unwrap_or(now_s);
+        if from >= resets_at {
+            continue;
+        }
+        let r = rates.account(c.account.id);
+        let due: Vec<i64> = due_resets(c, rates, session_threshold, now_s)
+            .into_iter()
+            .filter(|&d| d > from)
+            .collect();
+        // The budget spent by each deadline: `left` by the first refill's expiry, a week more
+        // by each next one, and everything by the weekly reset.
+        let mut deadlines: Vec<(f64, i64)> = due
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| (left + i as f64 * week.threshold, d.min(resets_at)))
+            .collect();
+        deadlines.push((left + due.len() as f64 * week.threshold, resets_at));
+        let mut before = 0.0;
+        let mut ok = true;
+        let mut planned = Vec::new();
+        for (total, deadline) in deadlines {
+            let Some(need) = spending_time(c, total, r, session_threshold, from) else {
+                ok = false;
+                break;
+            };
+            planned.push(Step {
                 c,
-                left,
-                rates.account(c.account.id),
-                session_threshold,
+                points: total - before,
+                elapsed_hours: need.elapsed_hours,
                 from,
-            )?;
-            Some((c, left, need, from, resets_at))
-        })
-        .collect();
-    spendable.sort_by_key(|&(c, _, _, _, resets_at)| (resets_at, c.account.id));
+                deadline,
+            });
+            before = total;
+        }
+        if !ok {
+            continue;
+        }
+        let hours_needed = planned.last().map_or(0.0, |s| s.elapsed_hours);
+        steps.extend(planned);
+        plans.insert(
+            c.account.id,
+            Plan {
+                left,
+                refills: due.len(),
+                deadline: due.first().map_or(resets_at, |&d| d.min(resets_at)),
+                resets_at,
+                hours_needed,
+            },
+        );
+    }
+    steps.sort_by_key(|s| (s.deadline, s.c.account.id));
 
     let mut out = HashMap::new();
     let mut needed = 0.0;
-    for (c, left, need, from, resets_at) in spendable {
-        needed += need.active_hours;
-        let available = rates.working_hours(from, resets_at);
+    for step in steps {
+        let c = step.c;
+        let r = rates.account(c.account.id);
+        needed += step.points / r.weekly_per_5h / r.five_per_hour;
+        let available = rates.working_hours(step.from, step.deadline);
         if available <= 0.0 {
             continue;
         }
-        let elapsed_available = (resets_at - from) as f64 / 3600.0;
-        let share = (needed / available).max(need.elapsed_hours / elapsed_available);
+        let plan = &plans[&c.account.id];
+        let elapsed_available = (step.deadline - step.from) as f64 / 3600.0;
+        let share = (needed / available).max(step.elapsed_hours / elapsed_available);
         let taken = promoted
             .get(&c.account.id)
-            .is_some_and(|&r| same_reset(Some(r), Some(resets_at)));
+            .is_some_and(|&r| same_reset(Some(r), Some(plan.resets_at)));
         let bar = if taken { STAY } else { ENTER };
         if share >= bar {
-            out.insert(
-                c.account.id,
-                Expiring {
-                    left,
-                    hours_needed: need.elapsed_hours,
-                    hours_available: available,
-                    resets_at,
-                },
-            );
+            out.entry(c.account.id).or_insert(Expiring {
+                left: plan.left,
+                refills: plan.refills,
+                deadline: plan.deadline,
+                hours_needed: plan.hours_needed,
+                hours_available: rates.working_hours(step.from, plan.resets_at),
+                resets_at: plan.resets_at,
+            });
         }
     }
     out
@@ -463,6 +577,7 @@ mod tests {
             weekly_cap: None,
             use_expiring: true,
             keep_running: false,
+            burn_first_until: None,
             added_at: 0,
             last_login_at: None,
         }
@@ -497,6 +612,8 @@ mod tests {
             held_back: false,
             expiring: None,
             stop_hold_until: None,
+            held_resets: Vec::new(),
+            reset_deadline: None,
         }
     }
 
@@ -510,6 +627,95 @@ mod tests {
             activity: vec![1.0; HOURS_PER_WEEK],
             ..Rates::default()
         }
+    }
+
+    fn holding(mut c: Candidate, kind: crate::store::ResetKind, until_h: i64) -> Candidate {
+        let id = c.held_resets.len() as i64 + 1;
+        c.held_resets.push(crate::store::HeldReset {
+            id,
+            account_id: c.account.id,
+            kind,
+            valid_until: NOW + until_h * 3600,
+        });
+        c
+    }
+
+    #[test]
+    fn a_reset_that_expires_before_the_weekly_reset_is_planned_into_this_week() {
+        use crate::store::ResetKind;
+        // 38 points left: 38 of 100 hours alone, but the full reset expires in 90 hours, so
+        // 38 are due by then and a refill of 98 more by the reset: 136 of 100 hours.
+        let alone = weekly(1, AccountState::Parked, 60.0, 100);
+        assert!(
+            expiring(
+                std::slice::from_ref(&alone),
+                &always_working(),
+                &none(),
+                98.0,
+                NOW
+            )
+            .is_empty()
+        );
+        let c = holding(alone, ResetKind::Full, 90);
+        assert_eq!(
+            due_resets(&c, &always_working(), 98.0, NOW),
+            vec![NOW + 90 * 3600]
+        );
+        let out = expiring(&[c], &always_working(), &none(), 98.0, NOW);
+        let e = out[&1];
+        assert_eq!((e.refills, e.deadline), (1, NOW + 90 * 3600), "{e:?}");
+        assert_eq!(e.resets_at, NOW + 100 * 3600);
+        assert!((e.left - 38.0).abs() < 1e-6, "{e:?}");
+        assert!((e.hours_needed - 136.0).abs() < 1e-6, "{e:?}");
+    }
+
+    #[test]
+    fn a_reset_that_next_week_can_use_waits_for_it() {
+        use crate::store::ResetKind;
+        // Expiring 150 hours after this week's reset: next week has time to reach the limit
+        // (98 of 150 hours, under 3/4), so this week plans without it.
+        let c = holding(
+            weekly(1, AccountState::Parked, 60.0, 100),
+            ResetKind::Weekly,
+            250,
+        );
+        assert!(due_resets(&c, &always_working(), 98.0, NOW).is_empty());
+        assert!(expiring(&[c], &always_working(), &none(), 98.0, NOW).is_empty());
+        // 110 hours after it is too little (98 > 3/4 of 110): it has to be used this week.
+        let c = holding(
+            weekly(1, AccountState::Parked, 60.0, 100),
+            ResetKind::Weekly,
+            210,
+        );
+        assert_eq!(
+            due_resets(&c, &always_working(), 98.0, NOW),
+            vec![NOW + 210 * 3600]
+        );
+        let e = expiring(&[c], &always_working(), &none(), 98.0, NOW)[&1];
+        assert_eq!((e.refills, e.deadline), (1, NOW + 100 * 3600));
+    }
+
+    #[test]
+    fn only_resets_that_refill_the_weekly_limit_count() {
+        use crate::store::ResetKind;
+        let mut c = weekly(1, AccountState::Parked, 60.0, 100);
+        c = holding(c, ResetKind::Fable, 90);
+        c = holding(c, ResetKind::FiveHour, 90);
+        assert!(due_resets(&c, &always_working(), 98.0, NOW).is_empty());
+        assert!(expiring(&[c], &always_working(), &none(), 98.0, NOW).is_empty());
+    }
+
+    #[test]
+    fn each_refill_needs_the_limit_reached_before_it_expires() {
+        use crate::store::ResetKind;
+        // Two full resets, expiring in 30 and 60 hours, on a week resetting in 160: 18 points
+        // by 30 hours, 116 by 60 (over the 45 hours that 3/4 of it allows), 214 by 160.
+        let mut c = weekly(1, AccountState::Parked, 80.0, 160);
+        c = holding(c, ResetKind::Full, 30);
+        c = holding(c, ResetKind::Full, 60);
+        let e = expiring(&[c], &always_working(), &none(), 98.0, NOW)[&1];
+        assert_eq!((e.refills, e.deadline), (2, NOW + 30 * 3600), "{e:?}");
+        assert!((e.hours_needed - 214.0).abs() < 1e-6, "{e:?}");
     }
 
     #[test]

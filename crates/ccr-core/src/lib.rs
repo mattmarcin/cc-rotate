@@ -20,6 +20,7 @@ pub mod process;
 pub mod profile_account;
 pub mod profile_usage;
 pub mod profiles;
+pub mod resets;
 pub mod scheduler;
 pub mod secret;
 pub mod setup;

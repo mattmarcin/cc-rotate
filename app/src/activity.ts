@@ -1,6 +1,7 @@
 // What the activity list says about each event in the store's log.
-import type { EventRow } from "./api";
+import type { EventRow, ResetKind } from "./api";
 import { h, type Child } from "./dom";
+import { dateTime, plural, RESET_KINDS } from "./format";
 
 /** Events left out unless "Show all" is on: renewals, skipped swaps, version notes, warm-ups, reorders. */
 const ROUTINE = new Set(["sync", "swap_skipped", "claude_version", "warm_up"]);
@@ -12,6 +13,7 @@ export const REASONS: Record<string, string> = {
   threshold_other: "at a usage limit",
   preferred_available: "now that it's ready again",
   weekly_expiring: "to use its weekly budget before it resets",
+  burn_first: "because you want it used first",
   stop_failure: "after Claude Code hit a limit",
   avoid_extra_usage: "so sessions wait instead of paying for extra usage",
   dead_login: "because the login stopped working",
@@ -115,6 +117,22 @@ export function describe(e: EventRow, labelOf: (id: number | null) => string): {
         return e.detail?.keep_running
           ? { parts: ["Set ", who, " to keep its 5-hour window running"] }
           : { parts: ["Set ", who, " to start its 5-hour window only when it's used"] };
+      }
+      if (e.reason === "held_resets") {
+        const who = nb(detail("label") || labelOf(e.account_from));
+        const kind = RESET_KINDS[detail("reset_kind") as ResetKind] ?? "";
+        const until = e.detail?.valid_until as number | undefined;
+        const added = e.detail?.added as number | undefined;
+        if (added) return { parts: ["Recorded ", plural(added, `${kind} limit reset`), " for ", who, until ? `, to use by ${dateTime(until)}` : ""] };
+        if (e.detail?.used) return { parts: ["Marked one of ", who, `'s ${kind} limit resets used`] };
+        return { parts: ["Forgot ", who, "'s limit resets"] };
+      }
+      if (e.reason === "burn_first") {
+        const until = e.detail?.until as number | null | undefined;
+        const who = nb(detail("label") || labelOf(e.account_from));
+        return until
+          ? { parts: ["Set ", who, ` to be used first until ${dateTime(until)}`] }
+          : { parts: ["Set ", who, " back to its usual place in the order"] };
       }
       if (e.reason === "weekly_cap") {
         const value = e.detail?.weekly_cap as number | null | undefined;

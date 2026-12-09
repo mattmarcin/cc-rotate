@@ -1,4 +1,5 @@
 // Time and number formatting for the dashboard. Copy is sentence case, no em dashes.
+import type { HeldReset, ResetKind } from "./api";
 
 const nowS = () => Date.now() / 1000;
 
@@ -44,4 +45,27 @@ export function ordinal(n: number): string {
   const tens = n % 100;
   const suffix = tens >= 11 && tens <= 13 ? "th" : (["th", "st", "nd", "rd"][n % 10] ?? "th");
   return `${n}${suffix}`;
+}
+
+/** "Tue, Dec 15, 11:59 PM": a moment that may be weeks away, in local time. */
+export function dateTime(atS: number): string {
+  return new Date(atS * 1000).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+/** Each kind of limit reset as Claude Code names it mid-sentence, in the order it lists them. */
+export const RESET_KINDS: Record<ResetKind, string> = { full: "full", weekly: "weekly", fable: "Fable", five_hour: "5-hour" };
+
+/**
+ * The resets in a sentence, as ccr-core's `resets::describe` writes it: "1 full limit reset,
+ * use within 6d 2h; 2 Fable limit resets, the first to use within 3d 1h". Null without any.
+ */
+export function resetsText(resets: HeldReset[]): string | null {
+  const parts: string[] = [];
+  for (const kind of Object.keys(RESET_KINDS) as ResetKind[]) {
+    const mine = resets.filter((r) => r.kind === kind);
+    if (mine.length === 0) continue;
+    const within = until(Math.min(...mine.map((r) => r.valid_until)));
+    parts.push(mine.length === 1 ? `1 ${RESET_KINDS[kind]} limit reset, use within ${within}` : `${mine.length} ${RESET_KINDS[kind]} limit resets, the first to use within ${within}`);
+  }
+  return parts.length > 0 ? parts.join("; ") : null;
 }

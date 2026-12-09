@@ -3018,3 +3018,59 @@ fn the_account_in_use_is_read_again_for_a_limit_the_status_line_does_not_report(
         .unwrap();
     assert!(!tick("claude-fable-5-2", 21.0, start + 85 * minute).confirm);
 }
+
+#[test]
+/// An account the user wants used first takes over at the next tick, and a request for it
+/// that no longer applies is skipped rather than swapping to another account.
+fn an_account_to_use_first_takes_over_at_the_next_tick() {
+    let env = Env::new();
+    let (store, a, _b, c) = pool(&env);
+    let now_s = time::now_s();
+    store.record_sample(&sample(a, 10.0, 20.0)).unwrap();
+    store.record_sample(&sample(c, 5.0, 10.0)).unwrap();
+    let input = format!(
+        r#"{{"model":{{"id":"claude-opus-4-1"}},"rate_limits":{{"five_hour":{{"used_percentage":12,"resets_at":{}}},"seven_day":{{"used_percentage":21,"resets_at":{}}}}}}}"#,
+        now_s + 3600,
+        now_s + 86_400 * 3
+    );
+    let tick = |at_ms: i64| {
+        statusline::tick(&store, &env.paths, &StatusInput::parse(&input), at_ms).unwrap()
+    };
+    assert!(
+        tick(time::now_ms()).swap.is_none(),
+        "a is kept until a limit"
+    );
+
+    store.set_burn_first_until(c, Some(now_s + 86_400)).unwrap();
+    let req = tick(time::now_ms() + 1000)
+        .swap
+        .expect("c is to be used first");
+    assert_eq!((req.from, req.reason), (Some(a), Reason::BurnFirst));
+    let out = swap::run(&store, &env.paths, &req).unwrap();
+    assert_eq!(
+        out,
+        SwapOutcome::Swapped {
+            from: Some(a),
+            to: c
+        }
+    );
+    let event = store.last_event_of(kind::SWAP).unwrap().unwrap();
+    assert_eq!(event.reason.as_deref(), Some("burn_first"));
+
+    // Turned off since the request: nothing takes over.
+    store.set_burn_first_until(c, None).unwrap();
+    let stale = SwapRequest {
+        from: Some(c),
+        ..req
+    };
+    store
+        .set_meta(swap::META_LAST_SWAP_AT, time::now_ms() - 700_000)
+        .unwrap();
+    assert_eq!(
+        swap::run(&store, &env.paths, &stale).unwrap(),
+        SwapOutcome::Skipped {
+            why: "no account to use first can take over now".into()
+        }
+    );
+    assert_eq!(store.active_account().unwrap().unwrap().id, c);
+}

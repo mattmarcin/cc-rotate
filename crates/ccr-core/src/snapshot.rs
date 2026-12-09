@@ -48,6 +48,11 @@ pub struct AccountView {
     pub reason: String,
     /// Its weekly budget would reset unused unless it is used now (`budget::expiring`).
     pub expiring: Option<crate::budget::Expiring>,
+    /// The limit resets it holds that can still be used, the soonest to expire first.
+    pub held_resets: Vec<crate::store::HeldReset>,
+    /// The user wants it used before every other account now (until
+    /// `Account::burn_first_until`).
+    pub burn_first: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -184,6 +189,8 @@ pub fn snapshot_at(store: &Store, paths: &Paths, now_ms: i64) -> Result<Snapshot
             rank: ranked.and_then(|r| r.rank),
             reason: ranked.map(|r| r.reason.clone()).unwrap_or_default(),
             expiring: policy.expiring(c).copied(),
+            held_resets: c.held_resets.clone(),
+            burn_first: c.burn_first(now_ms / 1000),
             account: c.account.clone(),
         });
     }

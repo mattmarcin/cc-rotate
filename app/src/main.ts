@@ -13,6 +13,7 @@ import {
   type ExtraUsage,
   type LoginProgress,
   type ProjectUsage,
+  type ResetKind,
   type Settings,
   type Snapshot,
   type SwapOutcome,
@@ -22,7 +23,7 @@ import {
 } from "./api";
 import { colorFor, usd } from "./chart";
 import { h, replace, type Child } from "./dom";
-import { ago, clock, ordinal, pct, until } from "./format";
+import { ago, clock, dateTime, ordinal, pct, RESET_KINDS, resetsText, until } from "./format";
 import { ChartPanel } from "./panel";
 import { dragRow, keyMove } from "./sortable";
 import { axis, fitLabels, laneEl, lanes, nextUp, overlay, planView, stateLine, summary } from "./timeline";
@@ -345,6 +346,7 @@ const isAccount = (id: number) => state.route.page === "account" && state.route.
 /** Pages that hold a form are built when opened, so a refresh never undoes what's being typed. */
 let settingsPage: HTMLElement | null = null;
 let accountForm: { id: number; weekly: WeeklyLimit; el: HTMLElement } | null = null;
+let resetsForm: { id: number; el: HTMLElement; update: (a: AccountView) => void } | null = null;
 let accountHistory: { id: number; hist: AccountHistory | null; failed: boolean } | null = null;
 
 function go(route: Route) {
@@ -356,6 +358,7 @@ function go(route: Route) {
   state.route = route;
   settingsPage = null;
   accountForm = null;
+  resetsForm = null;
   if (route.page === "account") {
     const id = route.id;
     accountHistory = { id, hist: null, failed: false };
@@ -735,6 +738,7 @@ function planSection(snap: Snapshot): Child {
             ? h("button", { class: "row-action quiet", "data-focus": `row-${a.id}`, onclick: () => useNow(a), title: `Swap to ${a.label} now` }, "Use now")
             : null;
     const st = stateLine(a, next === a.id);
+    const note = planNote(a);
     return h(
       "li",
       { class: `plan-row${a.id === snap.active_id ? " is-active" : ""}`, "data-id": a.id, style: { "--c": colorOf(a.id) } },
@@ -747,6 +751,7 @@ function planSection(snap: Snapshot): Child {
           { class: "plan-who", "data-focus": `plan-${a.id}`, title: a.reason ? `${a.rank ? `${ordinal(a.rank)} pick: ` : ""}${a.reason}` : null, onclick: () => go({ page: "account", id: a.id }) },
           h("span", { class: "plan-name" }, h("span", { class: "swatch" }), a.label, a.plan && h("span", { class: "plan-tag" }, a.plan)),
           h("span", { class: `plan-state ${a.state === "needs_login" ? "danger" : ""}`.trim() }, st),
+          note && h("span", { class: "plan-note", title: note }, note),
         ),
         action,
       ),
@@ -772,6 +777,13 @@ function planSection(snap: Snapshot): Child {
       h("p", { class: "muted" }, orderNote(snap.settings), p.weekly_limited > 0 ? ` Weekly budget left: ${p.weekly_accounts_left.toFixed(1)} of ${p.weekly_limited} ${p.weekly_limited === 1 ? "account" : "accounts"}.` : ""),
     ),
   );
+}
+
+/** The quiet line under an account's state: until when it's used first, and the limit resets it holds. */
+function planNote(a: AccountView): string | null {
+  const first = a.burn_first && a.burn_first_until ? `used first until ${clock(a.burn_first_until * 1000)}` : null;
+  const text = [first, resetsText(a.held_resets)].filter((p) => p !== null).join("; ");
+  return text ? `${text[0].toUpperCase()}${text.slice(1)}` : null;
 }
 
 function renderOverview() {
@@ -1049,6 +1061,188 @@ function accountSettings(a: AccountView): HTMLElement {
   );
 }
 
+const capitalize = (text: string) => `${text[0].toUpperCase()}${text.slice(1)}`;
+
+/** "2026-12-15" for a local day, as a date input holds it. */
+function localDay(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/** A date and an optional time field as the backend reads them: the end of the day without a time. */
+function pickedTime(date: HTMLInputElement, time: HTMLInputElement): string {
+  if (!date.value) throw new Error("Pick a date first.");
+  return time.value ? `${date.value} ${time.value}` : date.value;
+}
+
+/**
+ * The account's limit resets and "Use first until", built when its page opens so a refresh
+ * never clears what's being typed. `update` redraws only what the store holds.
+ */
+function accountResets(a: AccountView): { el: HTMLElement; update: (a: AccountView) => void } {
+  const id = a.id;
+  let label = a.label;
+  const today = localDay(new Date());
+  const held = h("div", { class: "held-resets" });
+  const firstNow = h("p", { class: "first-now" });
+
+  const kind = h(
+    "select",
+    null,
+    (Object.keys(RESET_KINDS) as ResetKind[]).map((k) => h("option", { value: k }, capitalize(RESET_KINDS[k]))),
+  );
+  const date = h("input", { type: "date", min: today });
+  const time = h("input", { type: "time" });
+  const count = h("input", { type: "number", min: 1, max: 20, step: 1, value: "1" });
+  const add = () => {
+    try {
+      const until = pickedTime(date, time);
+      const n = Number(count.value);
+      if (!Number.isInteger(n) || n < 1 || n > 20) throw new Error("Use a count from 1 to 20.");
+      const k = kind.value as ResetKind;
+      void act(
+        () => api.addHeldResets(id, k, until, n),
+        () => {
+          date.value = "";
+          time.value = "";
+          count.value = "1";
+          return `Recorded ${n === 1 ? `a ${RESET_KINDS[k]} limit reset` : `${n} ${RESET_KINDS[k]} limit resets`} for ${label}`;
+        },
+      );
+    } catch (e) {
+      say(e instanceof Error ? e.message : String(e), "error");
+    }
+  };
+
+  const firstDate = h("input", { type: "date", min: today });
+  const firstTime = h("input", { type: "time" });
+  const setFirst = () => {
+    try {
+      const until = pickedTime(firstDate, firstTime);
+      void act(
+        () => api.setBurnFirst(id, until),
+        () => {
+          firstDate.value = "";
+          firstTime.value = "";
+          return `${label} is used first until then`;
+        },
+      );
+    } catch (e) {
+      say(e instanceof Error ? e.message : String(e), "error");
+    }
+  };
+
+  // Forgetting every reset takes a second click; a redraw keeps it armed.
+  let armed = false;
+  const update = (a: AccountView) => {
+    label = a.label;
+    // Claude Code uses the one of a kind that expires first, so only that one can be marked used.
+    const groups: { kind: ResetKind; until: number; n: number; first: boolean }[] = [];
+    for (const r of a.held_resets) {
+      const same = groups.find((g) => g.kind === r.kind && g.until === r.valid_until);
+      if (same) same.n += 1;
+      else groups.push({ kind: r.kind, until: r.valid_until, n: 1, first: !groups.some((g) => g.kind === r.kind) });
+    }
+    if (groups.length === 0) armed = false;
+    rerender(
+      held,
+      groups.length === 0
+        ? h("p", { class: "muted" }, "None recorded.")
+        : h(
+            "ul",
+            null,
+            groups.map((g) =>
+              h(
+                "li",
+                null,
+                h(
+                  "span",
+                  null,
+                  h("strong", null, g.n === 1 ? `${capitalize(RESET_KINDS[g.kind])} limit reset` : `${g.n} ${RESET_KINDS[g.kind]} limit resets`),
+                  `, use by ${dateTime(g.until)} `,
+                  h("span", { class: "muted" }, `(in ${until(g.until)})`),
+                ),
+                g.first &&
+                  h(
+                    "button",
+                    {
+                      class: "btn small",
+                      "data-focus": `used-${g.kind}`,
+                      title: "Mark it used after you run /limit-reset in Claude Code",
+                      onclick: () => act(() => api.useHeldReset(id, g.kind), () => `Marked a ${RESET_KINDS[g.kind]} limit reset used`),
+                    },
+                    "Used",
+                  ),
+              ),
+            ),
+          ),
+      groups.length > 0 &&
+        h(
+          "button",
+          {
+            class: "link",
+            "data-focus": "forget-resets",
+            onclick: () => {
+              if (!armed) {
+                armed = true;
+                update(a);
+                return;
+              }
+              armed = false;
+              void act(() => api.clearHeldResets(id), () => `Forgot ${label}'s limit resets`);
+            },
+          },
+          armed ? "Yes, forget them all" : "Forget all",
+        ),
+    );
+    const firstUntil = a.burn_first_until !== null && a.burn_first_until * 1000 > Date.now() ? a.burn_first_until : null;
+    const notNow = a.state === "paused" ? " Not while it's paused." : a.state === "needs_login" ? " Not until it's signed in again." : "";
+    rerender(
+      firstNow,
+      firstUntil === null
+        ? h("span", { class: "muted" }, "Off. It's used in its usual place in your order.")
+        : [
+            `Used first until ${dateTime(firstUntil)} `,
+            h("span", { class: "muted" }, `(in ${until(firstUntil)}).${notNow}`),
+            " ",
+            h("button", { class: "btn small", "data-focus": "first-off", onclick: () => act(() => api.setBurnFirst(id, null), () => `${label} is back in its usual place`) }, "Turn off"),
+          ],
+    );
+  };
+
+  const field = (text: string, input: HTMLElement) => h("label", null, h("span", null, text), input);
+  const el = h(
+    "section",
+    { class: "card" },
+    h("h2", null, "Limit resets"),
+    h(
+      "p",
+      { class: "muted card-note" },
+      "Resets you can use with /limit-reset in Claude Code. cc-rotate uses the account's week up in time to use them before they expire. Mark one used after you use it.",
+    ),
+    held,
+    h(
+      "div",
+      { class: "inline-fields" },
+      field("Kind", kind),
+      field("Use by", date),
+      field("Time (optional)", time),
+      field("How many", count),
+      h("button", { class: "btn", onclick: add }, "Add"),
+    ),
+    h("h3", null, "Use first until"),
+    h("p", { class: "muted card-note" }, "cc-rotate uses this account before every other until then."),
+    firstNow,
+    h(
+      "div",
+      { class: "inline-fields" },
+      field("Date", firstDate),
+      field("Time (optional)", firstTime),
+      h("button", { class: "btn", onclick: setFirst }, "Set"),
+    ),
+  );
+  return { el, update };
+}
+
 function renderAccount(id: number) {
   const a = state.snap?.accounts.find((x) => x.id === id);
   if (!a) {
@@ -1059,7 +1253,9 @@ function renderAccount(id: number) {
   if (accountForm?.id !== id || accountForm.weekly !== a.weekly.effective) {
     accountForm = { id, weekly: a.weekly.effective, el: accountSettings(a) };
   }
-  mount(slots.live, accountForm.el);
+  if (resetsForm?.id !== id) resetsForm = { id, ...accountResets(a) };
+  resetsForm.update(a);
+  mount(slots.live, resetsForm.el, accountForm.el);
   rerender(slots.live, accountLive(a));
 }
 
