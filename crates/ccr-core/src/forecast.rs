@@ -354,6 +354,7 @@ mod tests {
                 weekly_cap: None,
                 use_expiring: true,
                 keep_running: false,
+                burn_first_until: None,
                 added_at: 0,
                 last_login_at: None,
             },
@@ -364,6 +365,8 @@ mod tests {
             held_back: false,
             expiring: None,
             stop_hold_until: None,
+            held_resets: Vec::new(),
+            reset_deadline: None,
         }
     }
 

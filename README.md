@@ -232,7 +232,16 @@ To leave out one account, untick **Use its weekly budget before it resets** on i
 To keep part of an account's week for yourself, set where rotation stops using it, on its page in the app or with `cc-rotate-ctl weekly-cap <label> 70` (`off` goes back to the setting).
 cc-rotate then treats 70% as that account's weekly limit, and only plans to use its budget up to there.
 
-### Keeping 5-hour windows running
+### Limit resets
+
+Claude Code can give an account limit resets: `/limit-reset` in Claude Code refills a limit at once, and each reset has a date it must be used by.
+cc-rotate can't read them yet, so tell it about them, on the account's page in the app or with `cc-rotate-ctl resets add <label> full --until 2026-12-15` (kinds: `full`, `weekly`, `fable`, `5-hour`; add `--count 2` for two).
+A refill doesn't move the account's weekly reset day, so a reset is worth the most early in a week, used up before the reset.
+cc-rotate plans for that: a full or weekly reset adds a week's budget to the week it has to be used in, and the account moves ahead in time to reach its limit before the reset expires and to use the refill before its weekly reset.
+When the account is at that limit, its line in `cc-rotate-ctl next --explain` and the app says it holds a reset: switch to it and run `/limit-reset`, then mark the reset used with **Used** on its page or `cc-rotate-ctl resets used <label>`.
+
+To use one account before every other for a while, whatever the plan says, use **Use first until** on its page or `cc-rotate-ctl burn-first <label> 2026-12-15` (`off` ends it).
+
 
 A 5-hour window starts with an account's first request and resets 5 hours later.
 An account that sits unused has no window running, so when rotation reaches it, its 5 hours only start then.
@@ -345,6 +354,8 @@ When its input or output isn't a terminal, it prints the status once and exits.
 | `cc-rotate-ctl weekly-limit <label> [auto\|yes\|no]` | Show or set whether an account has a weekly limit (`auto` detects it). |
 | `cc-rotate-ctl use-before-reset <label> [yes\|no]` | Show or set whether an account moves ahead when its weekly budget would reset unused. |
 | `cc-rotate-ctl weekly-cap <label> [<percent>\|off]` | Show or set the weekly usage at which rotation stops using an account, keeping the rest of its week for you. |
+| `cc-rotate-ctl resets [add <label> <kind> --until <when> \| used <label> [kind] \| clear <label>]` | Show, add or forget the limit resets your accounts hold. |
+| `cc-rotate-ctl burn-first <label> [<when>\|off]` | Show or set until when an account is used before every other. |
 | `cc-rotate-ctl keep-running <label> [yes\|no]` | Show or set whether cc-rotate starts an account's next 5-hour window with a short request as soon as one ends. |
 | `cc-rotate-ctl warm-up <label>` | Start an account's 5-hour window now with one short Haiku request, then read its usage. |
 | `cc-rotate-ctl events` | Recent swaps, logins and problems. |

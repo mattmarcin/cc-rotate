@@ -33,7 +33,10 @@ use crate::{credfile, time};
 /// 11: how long each session's process had run at its last total (`session_costs.ran_ms`).
 /// 12: the same API-price cost filed under the folder Claude Code was launched in
 /// (`projects`, `project_costs`, `project_sessions`).
-const SCHEMA_VERSION: i64 = 13;
+/// 13: an index for each account's readings of itself (`samples_own`).
+/// 14: the limit resets each account holds (`held_resets`), and until when the user wants an
+///     account used first (`burn_first_until`).
+const SCHEMA_VERSION: i64 = 14;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE accounts (
@@ -330,6 +333,73 @@ impl FromStr for WeeklyLimitSetting {
     }
 }
 
+/// What a limit reset refills when it is used (Claude Code's `/limit-reset`). Using one
+/// refills the limit at once and leaves the reset times as they were, so a weekly refill lasts
+/// only until the account's next weekly reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetKind {
+    /// Every limit.
+    Full,
+    /// The weekly limit on all models.
+    Weekly,
+    /// The Fable weekly limit.
+    Fable,
+    /// The 5-hour limit.
+    FiveHour,
+}
+
+impl ResetKind {
+    pub const ALL: [ResetKind; 4] = [Self::Full, Self::Weekly, Self::Fable, Self::FiveHour];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Weekly => "weekly",
+            Self::Fable => "fable",
+            Self::FiveHour => "five_hour",
+        }
+    }
+
+    /// The name Claude Code gives it ("a full reset", "a 5-hour reset").
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Weekly => "weekly",
+            Self::Fable => "Fable",
+            Self::FiveHour => "5-hour",
+        }
+    }
+
+    /// Whether using it refills the weekly limit on all models.
+    pub fn refills_weekly(self) -> bool {
+        matches!(self, Self::Full | Self::Weekly)
+    }
+}
+
+impl FromStr for ResetKind {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        Ok(match s.to_ascii_lowercase().as_str() {
+            "full" => Self::Full,
+            "weekly" | "week" => Self::Weekly,
+            "fable" => Self::Fable,
+            "five_hour" | "5-hour" | "5h" | "5hour" => Self::FiveHour,
+            other => bail!("expected full, weekly, fable or 5-hour, not {other:?}"),
+        })
+    }
+}
+
+/// One limit reset an account holds (schema 14).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HeldReset {
+    pub id: i64,
+    pub account_id: i64,
+    pub kind: ResetKind,
+    /// The last moment it can be used (epoch seconds).
+    pub valid_until: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Account {
     pub id: i64,
@@ -354,13 +424,16 @@ pub struct Account {
     /// cc-rotate starts the account's next 5-hour window with a small request as soon as one
     /// ends while it is not in use (`usage_check::warm_up`), because the user turned that on.
     pub keep_running: bool,
+    /// Until when (epoch seconds) the user wants the account used before every other
+    /// (`scheduler::Candidate::burn_first`).
+    pub burn_first_until: Option<i64>,
     pub added_at: i64,
     pub last_login_at: Option<i64>,
 }
 
 const ACCOUNT_COLS: &str = "id, label, email, account_uuid, org_uuid, org_name, subscription_type, \
     rate_limit_tier, state, position, added_at, last_login_at, weekly_limit, weekly_cap, use_expiring, \
-    keep_running";
+    keep_running, burn_first_until";
 
 fn parse_col<T: FromStr<Err = anyhow::Error>>(row: &Row, i: usize) -> rusqlite::Result<T> {
     let text: String = row.get(i)?;
@@ -387,6 +460,7 @@ fn account_from_row(row: &Row) -> rusqlite::Result<Account> {
         weekly_cap: row.get(13)?,
         use_expiring: row.get(14)?,
         keep_running: row.get(15)?,
+        burn_first_until: row.get(16)?,
     })
 }
 
@@ -606,6 +680,23 @@ const SAMPLE_COLS: &str = "id, ts, account_id, profile, session_id, model";
 const SCHEMA_V13: &str = r#"
 CREATE INDEX IF NOT EXISTS samples_own ON samples (account_id, ts, id)
     WHERE session_id IS NULL AND profile <> 'rotate';
+"#;
+
+/// Schema 14. Claude Code can refill an account's limits early with a limit reset
+/// (`/limit-reset`) that the account holds until a date; `held_resets` has one row per reset
+/// the user recorded (`ResetKind`), and the planner counts them as budget
+/// (`budget::expiring`). `burn_first_until` (epoch seconds) puts the account ahead of every
+/// other until then (`scheduler::Candidate::burn_first`); `migrate` adds that column only when it
+/// is missing, as the upgrade tests rerun migrations on stores this build created.
+const SCHEMA_V14: &str = r#"
+CREATE TABLE IF NOT EXISTS held_resets (
+    id          INTEGER PRIMARY KEY,
+    account_id  INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL CHECK (kind IN ('full', 'weekly', 'fable', 'five_hour')),
+    valid_until INTEGER NOT NULL,
+    added_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS held_resets_account ON held_resets (account_id, valid_until);
 "#;
 
 /// A reading of an account itself (`Sample::reads_account`), in SQL. Written as in the
@@ -1110,6 +1201,21 @@ impl Store {
             if version < 13 {
                 s.conn.execute_batch(SCHEMA_V13)?;
                 s.conn.pragma_update(None, "user_version", 13)?;
+            }
+            if version < 14 {
+                s.conn.execute_batch(SCHEMA_V14)?;
+                let has_column: bool = s.conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info('accounts')
+                                    WHERE name = 'burn_first_until')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if !has_column {
+                    s.conn.execute_batch(
+                        "ALTER TABLE accounts ADD COLUMN burn_first_until INTEGER;",
+                    )?;
+                }
+                s.conn.pragma_update(None, "user_version", 14)?;
             }
             Ok(())
         })
@@ -1618,6 +1724,97 @@ impl Store {
             bail!("account {id} does not exist");
         }
         Ok(())
+    }
+
+    /// Until when (epoch seconds) the account is used before every other; `None` turns that
+    /// off. A time already past turns it off too.
+    pub fn set_burn_first_until(&self, id: i64, until: Option<i64>) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE accounts SET burn_first_until = ?2 WHERE id = ?1",
+            params![id, until],
+        )?;
+        if n == 0 {
+            bail!("account {id} does not exist");
+        }
+        Ok(())
+    }
+
+    /// Record `count` limit resets of `kind` that the account holds until `valid_until`
+    /// (epoch seconds).
+    pub fn add_held_resets(
+        &self,
+        account_id: i64,
+        kind: ResetKind,
+        valid_until: i64,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            bail!("Give a count of 1 or more.");
+        }
+        self.immediate(|s| {
+            if s.account(account_id)?.is_none() {
+                bail!("account {account_id} does not exist");
+            }
+            let now = time::now_ms();
+            for _ in 0..count {
+                s.conn.execute(
+                    "INSERT INTO held_resets (account_id, kind, valid_until, added_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![account_id, kind.as_str(), valid_until, now],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The limit resets each account holds that can still be used at `now_s`, the soonest to
+    /// expire first. Expired ones are left in place: reading never writes.
+    pub fn held_resets(&self, now_s: i64) -> Result<Vec<HeldReset>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, account_id, kind, valid_until FROM held_resets
+             WHERE valid_until > ?1 ORDER BY valid_until, id",
+        )?;
+        let rows = stmt.query_map([now_s], |r| {
+            Ok(HeldReset {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                kind: parse_col(r, 2)?,
+                valid_until: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forget one limit reset of the account's, of `kind` if given: the one that expires first,
+    /// since that is the one Claude Code uses (`/limit-reset`). Expired ones go too. Returns
+    /// the one forgotten, if the account held one.
+    pub fn remove_held_reset(
+        &self,
+        account_id: i64,
+        kind: Option<ResetKind>,
+        now_s: i64,
+    ) -> Result<Option<HeldReset>> {
+        self.immediate(|s| {
+            s.conn
+                .execute("DELETE FROM held_resets WHERE valid_until <= ?1", [now_s])?;
+            let held = s
+                .held_resets(now_s)?
+                .into_iter()
+                .find(|r| r.account_id == account_id && kind.is_none_or(|k| r.kind == k));
+            if let Some(r) = &held {
+                s.conn
+                    .execute("DELETE FROM held_resets WHERE id = ?1", [r.id])?;
+            }
+            Ok(held)
+        })
+    }
+
+    /// Forget every limit reset the account holds. Returns how many there were.
+    pub fn clear_held_resets(&self, account_id: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM held_resets WHERE account_id = ?1",
+            [account_id],
+        )?)
     }
 
     pub fn rename_account(&self, id: i64, label: &str) -> Result<()> {
@@ -3171,7 +3368,11 @@ mod tests {
         drop(store);
         // As the store schema 12 left.
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("DROP INDEX samples_own;").unwrap();
+        conn.execute_batch(
+            "DROP INDEX samples_own; DROP TABLE held_resets;
+             ALTER TABLE accounts DROP COLUMN burn_first_until;",
+        )
+        .unwrap();
         conn.pragma_update(None, "user_version", 12).unwrap();
         drop(conn);
 
@@ -3213,6 +3414,70 @@ mod tests {
             email: Some(format!("{uuid}@example.com")),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn held_resets_are_recorded_used_soonest_first_and_expire() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s
+            .insert_account("main", &ident("u1"), AccountState::Active)
+            .unwrap();
+        let b = s
+            .insert_account("alt", &ident("u2"), AccountState::Parked)
+            .unwrap();
+        assert!(s.add_held_resets(a, ResetKind::Full, 2_000, 0).is_err());
+        assert!(s.add_held_resets(99, ResetKind::Full, 2_000, 1).is_err());
+        s.add_held_resets(a, ResetKind::Full, 3_000, 2).unwrap();
+        s.add_held_resets(a, ResetKind::Fable, 2_000, 1).unwrap();
+        s.add_held_resets(b, ResetKind::Weekly, 1_500, 1).unwrap();
+        let kinds = |now| {
+            s.held_resets(now)
+                .unwrap()
+                .iter()
+                .map(|r| (r.account_id, r.kind, r.valid_until))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(1_000),
+            vec![
+                (b, ResetKind::Weekly, 1_500),
+                (a, ResetKind::Fable, 2_000),
+                (a, ResetKind::Full, 3_000),
+                (a, ResetKind::Full, 3_000),
+            ]
+        );
+        // Expired ones are no longer listed.
+        assert_eq!(kinds(1_500).len(), 3);
+
+        // Using one forgets the one that expires first, of the kind given.
+        let used = s
+            .remove_held_reset(a, Some(ResetKind::Full), 1_000)
+            .unwrap();
+        assert_eq!(used.map(|r| r.kind), Some(ResetKind::Full));
+        let used = s.remove_held_reset(a, None, 1_000).unwrap().unwrap();
+        assert_eq!(used.kind, ResetKind::Fable);
+        assert_eq!(
+            s.remove_held_reset(a, Some(ResetKind::FiveHour), 1_000)
+                .unwrap(),
+            None
+        );
+        assert_eq!(kinds(1_000).len(), 2);
+        assert_eq!(s.clear_held_resets(a).unwrap(), 1);
+        // Removing deleted b's expired one too.
+        assert_eq!(s.remove_held_reset(b, None, 1_600).unwrap(), None);
+        assert!(kinds(0).is_empty());
+
+        // An account's resets go with it.
+        s.add_held_resets(b, ResetKind::Full, 3_000, 1).unwrap();
+        s.set_burn_first_until(b, Some(5_000)).unwrap();
+        assert_eq!(s.account(b).unwrap().unwrap().burn_first_until, Some(5_000));
+        s.set_burn_first_until(b, None).unwrap();
+        assert_eq!(s.account(b).unwrap().unwrap().burn_first_until, None);
+        assert!(s.set_burn_first_until(99, None).is_err());
+        s.remove_account(b).unwrap();
+        assert!(kinds(0).is_empty());
+        assert_eq!("5-hour".parse::<ResetKind>().unwrap(), ResetKind::FiveHour);
+        assert!("monthly".parse::<ResetKind>().is_err());
     }
 
     #[test]

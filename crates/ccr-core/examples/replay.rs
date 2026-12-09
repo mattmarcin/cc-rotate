@@ -458,6 +458,8 @@ fn candidates(
                 held_back: false,
                 expiring: None,
                 stop_hold_until: None,
+                held_resets: Vec::new(),
+                reset_deadline: None,
                 account,
             }
         })

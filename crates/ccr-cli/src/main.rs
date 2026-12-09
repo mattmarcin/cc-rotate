@@ -162,6 +162,18 @@ enum Command {
         #[arg(value_parser = ["yes", "no"])]
         value: Option<String>,
     },
+    /// Show, add or forget the limit resets your accounts hold (Claude Code's /limit-reset), so
+    /// rotation uses an account's week up in time to use its resets before they expire.
+    Resets {
+        #[command(subcommand)]
+        action: Option<ResetsCommand>,
+    },
+    /// Show or set until when an account is used before every other: a date like 2026-12-15,
+    /// a date and time like "2026-12-15 18:00", a span like 3d, or off.
+    BurnFirst {
+        account: String,
+        until: Option<String>,
+    },
     /// Show or set whether cc-rotate starts an account's next 5-hour window with a short request
     /// as soon as one ends while it's not in use: yes or no (the default).
     KeepRunning {
@@ -261,6 +273,32 @@ enum Command {
         pane: String,
         session: String,
     },
+}
+
+#[derive(Subcommand)]
+enum ResetsCommand {
+    /// Record limit resets an account holds: full, weekly, fable or 5-hour.
+    Add {
+        account: String,
+        kind: String,
+        /// When they expire: a date like 2026-12-15 (the end of that day), a date and time like
+        /// "2026-12-15 18:00", or a span like 7d.
+        #[arg(long, value_name = "WHEN")]
+        until: String,
+        /// How many of them.
+        #[arg(long, default_value_t = 1,
+              value_parser = clap::value_parser!(u64).range(1..=20))]
+        count: u64,
+    },
+    /// Forget one limit reset of an account's after you used it (the one that expires first,
+    /// of the kind given, if any).
+    #[command(alias = "remove")]
+    Used {
+        account: String,
+        kind: Option<String>,
+    },
+    /// Forget every limit reset an account holds.
+    Clear { account: String },
 }
 
 #[derive(Subcommand)]
@@ -508,6 +546,22 @@ fn dispatch(command: Command, store: &Store, paths: &Paths) -> Result<ExitCode> 
         }
         Command::UseBeforeReset { account, value } => {
             ranking::use_before_reset(store, &account, value.as_deref())?
+        }
+        Command::Resets { action } => match action {
+            None => ranking::resets(store)?,
+            Some(ResetsCommand::Add {
+                account,
+                kind,
+                until,
+                count,
+            }) => ranking::add_resets(store, &account, &kind, &until, count as usize)?,
+            Some(ResetsCommand::Used { account, kind }) => {
+                ranking::used_reset(store, &account, kind.as_deref())?
+            }
+            Some(ResetsCommand::Clear { account }) => ranking::clear_resets(store, &account)?,
+        },
+        Command::BurnFirst { account, until } => {
+            ranking::burn_first(store, &account, until.as_deref())?
         }
         Command::KeepRunning { account, value } => {
             ranking::keep_running(store, paths, &account, value.as_deref())?

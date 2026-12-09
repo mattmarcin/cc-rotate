@@ -147,6 +147,20 @@ pub fn status(snap: &Snapshot) -> String {
                 },
             );
         }
+        let now_s = snap.now_ms / 1000;
+        let held: Vec<&ccr_core::store::HeldReset> = a.held_resets.iter().collect();
+        if let Some(text) = ccr_core::resets::describe(&held, now_s) {
+            let _ = writeln!(out, "{:>2}  {:<width$}  {DIM}{text}{RESET}", "", "");
+        }
+        if let Some(until) = a.account.burn_first_until.filter(|_| a.burn_first) {
+            let _ = writeln!(
+                out,
+                "{:>2}  {:<width$}  {DIM}used first for {}{RESET}",
+                "",
+                "",
+                time::span(until - now_s)
+            );
+        }
     }
     let p = &snap.pool;
     let _ = writeln!(out);
