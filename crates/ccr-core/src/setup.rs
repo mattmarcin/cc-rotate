@@ -261,7 +261,33 @@ fn build_settings(
     obj.insert("statusLine".into(), Value::Object(status));
 
     set_ctl_hooks(obj, &ctl)?;
+    turn_off_account_dialog(obj)?;
     Ok((settings, downstream))
+}
+
+/// Turns off the dialog Claude Code (2.1.339 and later) shows when a session's login changes to
+/// another account: "This session belongs to another account". After each swap it stops every
+/// session until someone answers it. A value the user set already is kept, so `"0"` brings the
+/// dialog back.
+pub const ACCOUNT_DIALOG_OFF: &str = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG";
+
+fn turn_off_account_dialog(settings: &mut Map<String, Value>) -> Result<()> {
+    settings
+        .entry("env")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("settings.env is not an object")?
+        .entry(ACCOUNT_DIALOG_OFF)
+        .or_insert_with(|| json!("1"));
+    Ok(())
+}
+
+/// Whether the profile's settings say anything about Claude Code's account dialog.
+pub fn account_dialog_set(settings: &Value) -> bool {
+    settings
+        .pointer("/env")
+        .and_then(Value::as_object)
+        .is_some_and(|env| env.contains_key(ACCOUNT_DIALOG_OFF))
 }
 
 /// cc-rotate's hooks in the profile's settings, replacing earlier versions of them and keeping
@@ -303,8 +329,9 @@ fn set_ctl_hooks(settings: &mut Map<String, Value>, ctl: &str) -> Result<()> {
     )
 }
 
-/// Bring cc-rotate's hooks in an existing profile up to date (after an upgrade), leaving the
-/// rest of its settings as they are. Returns whether anything changed.
+/// Bring cc-rotate's hooks in an existing profile up to date (after an upgrade) and turn off
+/// Claude Code's account dialog unless the user set it, leaving the rest of its settings as they
+/// are. Returns whether anything changed.
 pub fn update_hooks(profile: &Path, ctl: &Path) -> Result<bool> {
     let path = profile.join("settings.json");
     let text =
@@ -316,6 +343,7 @@ pub fn update_hooks(profile: &Path, ctl: &Path) -> Result<bool> {
         .as_object_mut()
         .context("settings.json is not an object")?;
     set_ctl_hooks(obj, &command_path(ctl))?;
+    turn_off_account_dialog(obj)?;
     if settings == before {
         return Ok(false);
     }
@@ -846,6 +874,46 @@ mod tests {
         std::fs::write(template.join("settings.json"), first.to_string()).unwrap();
         let (second, _) = build_settings(&template, &rewrite, Path::new(ctl)).unwrap();
         assert_eq!(second, first);
+    }
+
+    #[test]
+    fn the_account_dialog_is_turned_off_unless_the_user_set_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (template, profile) = (root.path().join("t"), root.path().join("p"));
+        std::fs::create_dir_all(&template).unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+        let ctl = Path::new("/opt/bin/cc-rotate-ctl");
+        std::fs::write(
+            template.join("settings.json"),
+            json!({"env": {"FOO": "bar"}}).to_string(),
+        )
+        .unwrap();
+        let rewrite = PathRewriter::new(&template, &profile);
+        let (built, _) = build_settings(&template, &rewrite, ctl).unwrap();
+        assert_eq!(built["env"], json!({"FOO": "bar", ACCOUNT_DIALOG_OFF: "1"}));
+        assert!(account_dialog_set(&built));
+
+        // An upgrade adds it to a profile set up before, once.
+        let read = || -> Value {
+            serde_json::from_str(&std::fs::read_to_string(profile.join("settings.json")).unwrap())
+                .unwrap()
+        };
+        let mut old = built.clone();
+        old.as_object_mut().unwrap().remove("env");
+        assert!(!account_dialog_set(&old));
+        std::fs::write(profile.join("settings.json"), old.to_string()).unwrap();
+        assert!(update_hooks(&profile, ctl).unwrap());
+        assert_eq!(read()["env"], json!({ACCOUNT_DIALOG_OFF: "1"}));
+        assert!(
+            !update_hooks(&profile, ctl).unwrap(),
+            "a second upgrade changes nothing"
+        );
+
+        // A value the user chose stays.
+        old["env"] = json!({ACCOUNT_DIALOG_OFF: "0"});
+        std::fs::write(profile.join("settings.json"), old.to_string()).unwrap();
+        assert!(!update_hooks(&profile, ctl).unwrap());
+        assert_eq!(read()["env"], json!({ACCOUNT_DIALOG_OFF: "0"}));
     }
 
     #[test]
