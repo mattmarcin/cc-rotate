@@ -25,6 +25,7 @@ Because every session lives in one profile, sessions can see and message each ot
   It records every usage limit Claude Code reports for the account, copies renewed logins back into the store, and starts a swap at 98% of a 5-hour limit or at 100% of a weekly limit.
 - A swap takes the same lock Claude Code uses when it renews a login, saves the outgoing account's latest login, and writes the next account's login into the profile.
   Claude Code notices the change and uses the new account on its next request.
+  Claude Code 2.1.339 and later would first stop each session to ask whether to continue on the new account, so setup turns that question off in the profile (`CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` in its `settings.json`; set it to `"0"` to keep the question).
 - A turn that already hit a limit stops, and keeps the login it started with, so a swap alone would leave it waiting until that account resets.
   A hook in the cc-rotate profile waits in the background until the profile holds an account with room, then wakes the session, which carries on with that account (see **Unattended runs**).
 - Before picking an account, cc-rotate also reads the last usage Claude Code saw in each of your other Claude Code profiles, so an account an agent used up in its own profile is not picked.
@@ -351,7 +352,7 @@ When its input or output isn't a terminal, it prints the status once and exits.
 | `cc-rotate-ctl doctor` | Check the profile, the store and Claude Code. |
 | `cc-rotate-ctl backup <file>` | Print a daily backup of the profile's login file, decrypted. It contains tokens, so keep the output private. |
 | `cc-rotate-ctl config [key] [value]` | Show or change settings. `--unset` restores a default. |
-| `cc-rotate-ctl setup` | Create the cc-rotate profile. `--from <dir>` picks the template, `--force` rebuilds it. `--remove-alias` removes the `cc-rotate` PowerShell function older versions added; with an existing profile, that is all it does. `--keep-existing` keeps an existing profile instead of failing, only updating cc-rotate's hooks in it. |
+| `cc-rotate-ctl setup` | Create the cc-rotate profile. `--from <dir>` picks the template, `--force` rebuilds it. `--remove-alias` removes the `cc-rotate` PowerShell function older versions added; with an existing profile, that is all it does. `--keep-existing` keeps an existing profile instead of failing, only updating cc-rotate's hooks in it and turning off Claude Code's account dialog. |
 | `cc-rotate-ctl dashboard` | Open the desktop app. |
 
 ### Settings
@@ -467,6 +468,7 @@ To undo it: `launchctl bootout gui/$(id -u)/local.herdr-server`, then delete the
 - On a Mac, a session that starts signed out although your accounts are signed in is usually one started over SSH (see **macOS over SSH**).
 - Errors from the status line and hooks go to `logs/cc-rotate.log` in the data folder (see **Platforms**).
 - An account marked **Signed out** had its login rejected by Anthropic, or its sign-in ended. Choose **Sign in again** in the app, or run `cc-rotate-ctl login --relogin <label>`.
+- A session stopped at "This session belongs to another account" after a swap has a profile from before cc-rotate turned that question off: run `cc-rotate-ctl setup --keep-existing`, then answer the question once in each open session.
 - After "A session didn't continue", look at that session: if it still shows the usage limit, type `continue`. The notification names the Claude Code version when it isn't one cc-rotate was tested with.
 - A daily encrypted backup of the profile's login file is kept in `backups` in the data folder.
   `cc-rotate-ctl backup <file>` prints one decrypted.

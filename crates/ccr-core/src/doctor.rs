@@ -661,6 +661,11 @@ fn profile_settings_check(paths: &Paths) -> Check {
             Status::Warn,
             "The StopFailure hook is from an older cc-rotate, so a session stopped at a usage limit doesn't continue after a swap. Run `cc-rotate-ctl setup --keep-existing`.",
         ),
+        (true, true) if !crate::setup::account_dialog_set(&settings) => check(
+            "Profile",
+            Status::Warn,
+            "Claude Code stops each session after a swap to ask whether to continue on the new account. Run `cc-rotate-ctl setup --keep-existing` to turn that question off.",
+        ),
         (true, true) => check(
             "Profile",
             Status::Ok,
@@ -925,6 +930,7 @@ mod tests {
         std::fs::write(
             paths.settings_file(),
             serde_json::json!({
+                "env": {crate::setup::ACCOUNT_DIALOG_OFF: "1"},
                 "statusLine": {"type": "command", "command": format!("{short_cmd} statusline")},
                 "hooks": {
                     "StopFailure": [{"hooks": [{
@@ -947,5 +953,31 @@ mod tests {
         let missing_bin = herdr::Detected::Installed(root.path().join("no-such-herdr"));
         let herdr = herdr_check(&paths, Ok(missing_bin));
         assert_eq!(herdr.status, Status::Ok, "{}", herdr.detail);
+    }
+
+    #[test]
+    fn a_profile_that_leaves_the_account_dialog_on_is_flagged() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new(root.path().join("data"), root.path().join("profile"));
+        std::fs::create_dir_all(&paths.profile_dir).unwrap();
+        let ctl = "/usr/local/bin/cc-rotate-ctl";
+        let mut settings = serde_json::json!({
+            "statusLine": {"type": "command", "command": format!("{ctl} statusline")},
+            "hooks": {"StopFailure": [{"hooks": [{
+                "type": "command",
+                "command": format!("{ctl} hook stop-failure"),
+                "asyncRewake": true
+            }]}]}
+        });
+        std::fs::write(paths.settings_file(), settings.to_string()).unwrap();
+        let c = profile_settings_check(&paths);
+        assert_eq!(c.status, Status::Warn, "{}", c.detail);
+        assert!(c.detail.contains("setup --keep-existing"), "{}", c.detail);
+
+        // Any value counts: "0" means the user wants the dialog.
+        settings["env"] = serde_json::json!({crate::setup::ACCOUNT_DIALOG_OFF: "0"});
+        std::fs::write(paths.settings_file(), settings.to_string()).unwrap();
+        let c = profile_settings_check(&paths);
+        assert_eq!(c.status, Status::Ok, "{}", c.detail);
     }
 }
