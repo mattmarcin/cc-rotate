@@ -29,7 +29,8 @@
 //!
 //! The account in use is only read by `confirm_active`: to confirm a threshold swap, and now and
 //! then when the status line asks (spec section 20.4: readings it could not attribute, paid extra
-//! usage, a window limited to one model family). It uses a copy of the profile's login whose
+//! usage, a window limited to one model family), or when the app sees sessions at work that have no
+//! status line (section 20.6). It uses a copy of the profile's login whose
 //! refresh token is removed, so Claude Code cannot renew it.
 //!
 //! The usage endpoint limits how often each login may ask: it answers 429 with a `retry-after` of
@@ -377,17 +378,97 @@ fn next_routine(store: &Store, paths: &Paths, now_ms: i64) -> Result<Option<i64>
     Ok(None)
 }
 
+/// When the account in use was last read because sessions without a status line work
+/// (`active_due`).
+const META_ACTIVE_READ_AT: &str = "active_read_at";
+/// How long to wait between those readings, by how fast the account is being used
+/// (`active_wait_ms`). The usage endpoint refuses a login for up to an hour after a few hours of
+/// asking every 10 minutes, so it is asked more often only when the limit is near.
+pub const ACTIVE_WAIT_MIN_MS: i64 = 5 * 60_000;
+pub const ACTIVE_WAIT_MAX_MS: i64 = 20 * 60_000;
+/// The wait while the pace is not known.
+pub const ACTIVE_WAIT_MS: i64 = 10 * 60_000;
+/// Readings further apart than this say little about the pace now.
+const PACE_WITHIN_MS: i64 = 45 * 60_000;
+
+/// Whether to read the account in use now (`confirm_active`, spec section 20.6): a session
+/// without a status line has been at work on it since its last own reading, so nothing else says
+/// how much it has used. Not sooner than `active_wait_ms` after the account became active, was
+/// last read, or a reading was last tried, and not while the usage endpoint's wait runs (R17).
+/// Saying yes counts as a try.
+fn active_due(store: &Store, paths: &Paths, now_ms: i64) -> Result<bool> {
+    if !checks_on(store, paths)? || store.meta(swap::META_PROFILE_FOREIGN)?.as_deref() == Some("1")
+    {
+        return Ok(false);
+    }
+    let Some(active) = store.active_account()? else {
+        return Ok(false);
+    };
+    // A refusal of the profile's login sets no `problem`, unlike a failed check of the stored one.
+    let st = state(store, active.id)?;
+    if st.problem.is_none() && st.not_before.is_some_and(|t| t > now_ms) {
+        return Ok(false);
+    }
+    // Times ahead of the clock (it was set back) count as now, so the wait still ends.
+    let read = store.own_reading(active.id)?.map_or(0, |s| s.ts);
+    let since = swap::active_since(store)?.max(read).min(now_ms);
+    let tried = store.meta_i64(META_ACTIVE_READ_AT)?.unwrap_or(0);
+    let wait = active_wait_ms(store, active.id, now_ms)?;
+    if now_ms - since < wait || (now_ms - tried).abs() < wait {
+        return Ok(false);
+    }
+    if !crate::untracked::working_since(store, paths, since)? {
+        return Ok(false);
+    }
+    store.set_meta(META_ACTIVE_READ_AT, now_ms)?;
+    Ok(true)
+}
+
+/// Half the time until a window of the account reaches its threshold at the pace between its last
+/// two own readings, within `ACTIVE_WAIT_MIN_MS` and `ACTIVE_WAIT_MAX_MS`.
+fn active_wait_ms(store: &Store, account_id: i64, now_ms: i64) -> Result<i64> {
+    let Some(last) = store.own_reading(account_id)? else {
+        return Ok(ACTIVE_WAIT_MS);
+    };
+    let Some(before) = store
+        .own_reading_until(account_id, last.ts - 1)?
+        .filter(|s| last.ts - s.ts <= PACE_WITHIN_MS)
+    else {
+        return Ok(ACTIVE_WAIT_MS);
+    };
+    let (pool, _) = swap::load_pool(store, now_ms / 1000)?;
+    let elapsed = (last.ts - before.ts) as f64;
+    let wait = pool
+        .iter()
+        .filter(|c| c.account.id == account_id)
+        .flat_map(|c| &c.windows)
+        .filter(|w| w.applies && !w.blocking())
+        .filter_map(|w| {
+            let used = last.window(&w.name)?.pct - before.window(&w.name)?.pct;
+            // Less used than before: the window reset in between.
+            (used > 0.0).then(|| w.room() * elapsed / used / 2.0)
+        })
+        .fold(ACTIVE_WAIT_MAX_MS as f64, f64::min);
+    Ok((wait as i64).max(ACTIVE_WAIT_MIN_MS))
+}
+
 /// What the background runs next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Due {
+    /// Read the account in use (`confirm_active`).
+    Active,
     Check(i64),
     WarmUp(i64),
 }
 
-/// The next background job: a held-back account's check first (it is out of use until
-/// settled), then a warm-up (a window should start as soon as the last one ended), then the
+/// The next background job: a reading of the account in use first, when sessions spend it unseen
+/// (`active_due`), then a held-back account's check (it is out of use until settled), then a
+/// warm-up (a window should start as soon as the last one ended), then the
 /// most overdue check (`next_due`).
 pub fn next_job(store: &Store, paths: &Paths, now_ms: i64) -> Result<Option<Due>> {
+    if active_due(store, paths, now_ms)? {
+        return Ok(Some(Due::Active));
+    }
     if let Some(id) = next_held_back(store, paths, now_ms)? {
         return Ok(Some(Due::Check(id)));
     }
@@ -2581,6 +2662,114 @@ mod tests {
             "refresh-a",
             "the store is untouched"
         );
+    }
+
+    /// A session with no status line wrote its transcript at `at_ms`.
+    fn unreported_work(e: &Env, at_ms: i64) {
+        let dir = e.paths.profile_dir.join("projects/C--p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = std::time::UNIX_EPOCH + Duration::from_millis(at_ms as u64);
+        std::fs::File::create(dir.join("s1.jsonl"))
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    fn own_reading(e: &Env, account_id: i64, pct: f64, ts: i64) {
+        own_reading_until(e, account_id, pct, ts, ts / 1000 + 3600);
+    }
+
+    /// A check's reading at `ts` of a 5-hour window that resets at `resets_at` (epoch seconds).
+    fn own_reading_until(e: &Env, account_id: i64, pct: f64, ts: i64, resets_at: i64) {
+        e.store
+            .record_sample(&Sample {
+                ts,
+                account_id,
+                profile: SOURCE.into(),
+                session_id: None,
+                model: None,
+                windows: vec![SampleWindow {
+                    name: scheduler::FIVE_HOUR.into(),
+                    pct,
+                    resets_at: Some(resets_at),
+                }],
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn the_active_account_is_read_while_unreported_sessions_work() {
+        let e = env();
+        let now = time::now_ms();
+        let a = account(&e, "a", "ua", AccountState::Active);
+        // As a swap leaves it.
+        e.store.set_meta(swap::META_PROFILE_FOREIGN, "0").unwrap();
+        let next = |at: i64| next_job(&e.store, &e.paths, at).unwrap();
+        assert_eq!(next(now), None, "nobody works");
+
+        unreported_work(&e, now - 1000);
+        assert_eq!(next(now), Some(Due::Active));
+        assert_eq!(next(now + 60_000), None, "just tried");
+        let again = now + ACTIVE_WAIT_MS;
+        assert_eq!(next(again), Some(Due::Active), "the reading never came");
+
+        own_reading(&e, a, 40.0, again);
+        assert_eq!(next(again + 3 * ACTIVE_WAIT_MAX_MS), None, "no work since");
+        unreported_work(&e, again + 60_000);
+        assert_eq!(next(again + ACTIVE_WAIT_MS - 1000), None);
+        assert_eq!(next(again + ACTIVE_WAIT_MS), Some(Due::Active));
+    }
+
+    #[test]
+    fn the_active_account_is_read_by_how_fast_it_is_used() {
+        let wait = |before: f64, last: f64, apart_min: i64| {
+            let e = env();
+            let now = time::now_ms();
+            let a = account(&e, "a", "ua", AccountState::Active);
+            let reset = now / 1000 + 4 * 3600;
+            for (pct, ts) in [(before, now - apart_min * 60_000), (last, now)] {
+                own_reading_until(&e, a, pct, ts, reset);
+            }
+            active_wait_ms(&e.store, a, now).unwrap() / 60_000
+        };
+        // The 5-hour threshold is 98%.
+        assert_eq!(
+            wait(38.0, 48.0, 10),
+            20,
+            "50 minutes left, half is over the most"
+        );
+        assert_eq!(wait(58.0, 78.0, 10), 5, "10 minutes left");
+        assert_eq!(wait(68.0, 78.0, 14), 14, "28 minutes left");
+        assert_eq!(wait(90.0, 97.0, 10), 5, "never sooner than the least");
+        assert_eq!(wait(40.0, 40.0, 10), 20, "not used");
+        assert_eq!(wait(90.0, 3.0, 10), 20, "the window reset");
+        assert_eq!(wait(10.0, 90.0, 60), 10, "too far apart to tell");
+    }
+
+    #[test]
+    fn the_active_account_is_not_read_when_it_may_not_be() {
+        let e = env();
+        let now = time::now_ms();
+        let a = account(&e, "a", "ua", AccountState::Active);
+        unreported_work(&e, now - 1000);
+        let next = |at: i64| next_job(&e.store, &e.paths, at).unwrap();
+
+        let refused = CheckState {
+            not_before: Some(now + 60_000),
+            ..Default::default()
+        };
+        save_state(&e.store, a, &refused).unwrap();
+        assert_eq!(next(now), None, "the usage endpoint asked to wait");
+        save_state(&e.store, a, &CheckState::default()).unwrap();
+
+        e.store.set_meta(swap::META_PROFILE_FOREIGN, "1").unwrap();
+        assert_eq!(next(now), None, "the profile's login is not the pool's");
+        e.store.set_meta(swap::META_PROFILE_FOREIGN, "0").unwrap();
+
+        e.store.set_setting("usage_checks", Some("false")).unwrap();
+        assert_eq!(next(now), None, "checks are off");
+        e.store.set_setting("usage_checks", Some("true")).unwrap();
+        assert_eq!(next(now), Some(Due::Active));
     }
 
     #[test]

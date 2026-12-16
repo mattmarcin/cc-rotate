@@ -30,6 +30,9 @@ Because every session lives in one profile, sessions can see and message each ot
   A hook in the cc-rotate profile waits in the background until the profile holds an account with room, then wakes the session, which carries on with that account (see **Unattended runs**).
 - Before picking an account, cc-rotate also reads the last usage Claude Code saw in each of your other Claude Code profiles, so an account an agent used up in its own profile is not picked.
   If an account still turns out to be used up right after a swap, cc-rotate moves on at once instead of waiting out the 2-minute minimum between swaps.
+- Sessions that another program runs (the Claude Agent SDK, Paseo, `claude -p`) have no status line.
+  While one is working, the cc-rotate app checks the account in use itself, every 5 to 20 minutes depending on how soon it would reach a limit, and swaps the same way.
+  This needs the app running and usage checks on.
 - Accounts that are not in use get a usage check from time to time: cc-rotate runs Claude Code's own `/usage` with that account's login in a scratch folder, which shows how much of each limit is used without sending a prompt or using any of the account's limits.
   A swap also checks the account it is about to use first when its usage data is more than 15 minutes old.
 - For accounts you choose, cc-rotate can also keep a 5-hour window running: as soon as one ends while the account isn't in use, Claude Code sends one short Haiku request with its login (see **Keeping 5-hour windows running**).

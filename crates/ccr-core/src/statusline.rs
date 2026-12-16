@@ -744,9 +744,9 @@ fn is_stale_reading(store: &Store, sample: &Sample, now_ms: i64) -> Result<bool>
 /// does (the desktop app's watcher, `cc-rotate-ctl status`). It also records the usage the
 /// user's other profiles read (`profile_usage`), which the tick leaves out to stay within its
 /// time budget. Returns a swap request when the profile's login turned out to be dead, or when
-/// an account without a weekly limit or an earlier expiring week is ready (the same rules and throttling
-/// as a tick,
-/// but no threshold triggers, since those need a live reading).
+/// an account without a weekly limit or an earlier expiring week is ready, by the same rules and
+/// throttling as a tick. The threshold triggers need a live reading, so they count only while a
+/// usage check of the account in use is recent (`recently_checked`).
 pub fn sync(store: &Store, paths: &Paths) -> Result<Option<SwapRequest>> {
     sync_at(store, paths, crate::time::now_ms())
 }
@@ -770,7 +770,13 @@ pub fn sync_at(store: &Store, paths: &Paths, now_ms: i64) -> Result<Option<SwapR
         store.set_meta(META_SWAP_REQUESTED_AT, now_ms)?;
         return Ok(Some(req));
     }
-    let Some(reason) = scheduler::decide(&pool, policy, timing, dead_login, false) else {
+    let Some(reason) = scheduler::decide(
+        &pool,
+        policy,
+        timing,
+        dead_login,
+        recently_checked(store, active.id, now_ms)?,
+    ) else {
         return Ok(None);
     };
     store.set_meta(META_SWAP_REQUESTED_AT, now_ms)?;
@@ -779,6 +785,21 @@ pub fn sync_at(store: &Store, paths: &Paths, now_ms: i64) -> Result<Option<SwapR
         to: None,
         reason,
         wait: false,
+    }))
+}
+
+/// How long a usage check of the account in use counts as a live reading for a sync. Long enough
+/// to ask again when another swap holds the first request up, and over well before the next check.
+const CHECKED_LATELY_MS: i64 = 2 * 60_000;
+
+/// Whether a usage check read the account in use within `CHECKED_LATELY_MS`, and since it became
+/// active. A reading from before that is what the swap that picked it went by.
+fn recently_checked(store: &Store, active_id: i64, now_ms: i64) -> Result<bool> {
+    let since = swap::active_since(store)?;
+    Ok(store.own_reading(active_id)?.is_some_and(|s| {
+        s.profile == crate::usage_check::SOURCE
+            && s.ts >= since
+            && (0..CHECKED_LATELY_MS).contains(&(now_ms - s.ts))
     }))
 }
 

@@ -826,7 +826,7 @@ impl Timing {
 }
 
 /// Whether a tick should request a swap now. `thresholds: false` leaves out the threshold
-/// triggers (the app's background sync, which has no live reading of its own).
+/// triggers (the app's background sync without a recent check of the account in use).
 pub fn decide(
     candidates: &[Candidate],
     policy: Policy,
