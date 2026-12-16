@@ -2012,7 +2012,12 @@ impl Store {
     /// The latest reading of the account itself (`Sample::reads_account`): a usage check, or
     /// another profile's `/usage`. Each window at its usage as of that reading.
     pub fn own_reading(&self, account_id: i64) -> Result<Option<Sample>> {
-        self.sample_until(account_id, i64::MAX, true, true)
+        self.own_reading_until(account_id, i64::MAX)
+    }
+
+    /// The latest reading of the account itself taken at or before `until_ms`.
+    pub fn own_reading_until(&self, account_id: i64, until_ms: i64) -> Result<Option<Sample>> {
+        self.sample_until(account_id, until_ms, true, true)
     }
 
     /// The account's latest sample taken at or before `until_ms`, with each window's `high` for

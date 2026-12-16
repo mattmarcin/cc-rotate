@@ -789,7 +789,7 @@ pub fn sync_at(store: &Store, paths: &Paths, now_ms: i64) -> Result<Option<SwapR
 }
 
 /// How long a usage check of the account in use counts as a live reading for a sync. Long enough
-/// to ask again when another swap holds the first request up, and over before the next check.
+/// to ask again when another swap holds the first request up, and over well before the next check.
 const CHECKED_LATELY_MS: i64 = 2 * 60_000;
 
 /// Whether a usage check read the account in use within `CHECKED_LATELY_MS`, and since it became
