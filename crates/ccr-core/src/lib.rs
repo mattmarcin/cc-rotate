@@ -30,6 +30,7 @@ pub mod store;
 pub mod swap;
 pub mod time;
 pub mod uninstall;
+pub mod untracked;
 pub mod usage_check;
 pub mod usage_report;
 pub mod waiting;

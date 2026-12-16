@@ -4,7 +4,8 @@
 //! switching back to an account without a weekly limit), and every 30 seconds it refreshes the tray
 //! tooltip and checks whether an exhausted pool has an account ready again, since both move
 //! with the clock even when nothing is written. Every minute it starts the next background job
-//! (`usage_check::next_job`), one at a time: a usage check of the account most overdue for one,
+//! (`usage_check::next_job`), one at a time: a reading of the account in use while sessions
+//! without a status line spend it, a usage check of the account most overdue for one,
 //! so the dashboard knows how much every account has left, or a warm-up that starts the 5-hour
 //! window of an account the user keeps running.
 
@@ -121,7 +122,7 @@ fn run(app: &AppHandle, store: &Store, paths: &Paths, watch: &mut Watch) {
     }
 }
 
-/// Run the next background job (a check or a warm-up), unless one is still running. Its
+/// Run the next background job (a reading, a check or a warm-up), unless one is still running. Its
 /// results arrive like any other write, through `data_version`.
 fn start_due_check(store: &Store, paths: &Paths, checking: &Arc<AtomicBool>) {
     if checking.swap(true, Ordering::AcqRel) {
@@ -135,6 +136,10 @@ fn start_due_check(store: &Store, paths: &Paths, checking: &Arc<AtomicBool>) {
     std::thread::spawn(move || {
         if let Ok((store, paths)) = ccr_core::open(None) {
             match due {
+                // What it finds is acted on by the next background sync.
+                Due::Active => {
+                    let _ = usage_check::confirm_active(&store, &paths);
+                }
                 Due::Check(id) => {
                     let _ = usage_check::check(&store, &paths, id, Trigger::Background);
                 }

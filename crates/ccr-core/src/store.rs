@@ -858,8 +858,9 @@ const LATE_RUN_MS: i64 = 120_000;
 const NEW_SESSION_MS: i64 = 60_000;
 const PROCESS_START_EARLIER_MS: i64 = 20_000;
 /// How often an unchanged session row has its `seen_ms` refreshed, which only keeps it from
-/// being pruned: so most ticks only read.
-const SESSION_SEEN_REFRESH_MS: i64 = 10 * 60_000;
+/// being pruned and tells a session that reports from one that does not (`untracked`): so most
+/// ticks only read.
+pub(crate) const SESSION_SEEN_REFRESH_MS: i64 = 10 * 60_000;
 
 const WAITING_COLS: &str = "session_id, since_ms, account_id, hook_pid, hook_started, state, \
     woken_at, woken_account_id, woken_accounts, updated_at";
@@ -2473,6 +2474,15 @@ impl Store {
             )?;
             Ok(since)
         })
+    }
+
+    /// Whether the session's status line reported usage at or after `since_ms`.
+    pub fn session_reported_since(&self, session_id: &str, since_ms: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM session_readings WHERE session_id = ?1 AND seen_ms >= ?2)",
+            params![session_id, since_ms],
+            |r| r.get(0),
+        )?)
     }
 
     // ---- what use would cost at API prices ---------------------------------------------------

@@ -876,3 +876,40 @@ fn a_relogin_racing_an_identification_leaves_the_store_and_the_profile_agreeing(
         }
     );
 }
+
+/// With no status line running, the app's check of the account in use is what notices its limit,
+/// and the sync after it asks for the swap.
+#[test]
+fn a_check_that_finds_the_active_account_at_its_limit_leads_to_a_swap() {
+    let e = env();
+    let store = e.store();
+    let a = add(&store, "a", AccountState::Active);
+    let b = add(&store, "b", AccountState::Parked);
+    profile_login(&e, "a1");
+    statusline::sync(&store, &e.paths).unwrap();
+    store
+        .record_sample(&five_hour(b, 5.0, time::now_ms()))
+        .unwrap();
+
+    e.answer("ua", 50.0);
+    let out = usage_check::confirm_active(&store, &e.paths).unwrap();
+    assert!(matches!(out, CheckOutcome::Read { .. }), "{out:?}");
+    assert!(statusline::sync(&store, &e.paths).unwrap().is_none());
+
+    e.answer("ua", 99.0);
+    usage_check::confirm_active(&store, &e.paths).unwrap();
+    let later = time::now_ms() + 3 * 60_000;
+    assert!(
+        statusline::sync_at(&store, &e.paths, later)
+            .unwrap()
+            .is_none(),
+        "an old check is no live reading"
+    );
+    let req = statusline::sync(&store, &e.paths)
+        .unwrap()
+        .expect("at its limit");
+    assert_eq!((req.from, req.reason), (Some(a), Reason::FiveHour));
+    let out = swap::run(&store, &e.paths, &req).unwrap();
+    assert!(matches!(out, SwapOutcome::Swapped { .. }), "{out:?}");
+    assert_eq!(store.active_account().unwrap().unwrap().id, b);
+}
