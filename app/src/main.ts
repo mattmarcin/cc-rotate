@@ -210,9 +210,9 @@ function checkMessage(label: string, r: CheckOutcome): string {
 /** The usage check facts on the account page. */
 function checkText(a: AccountView): string {
   const c = a.usage_check;
-  if (a.state === "active") return "not needed while in use";
   if (c.held_back) return "on hold until a check confirms its login";
-  if (c.problem) return c.problem;
+  // A problem is about the saved login, which a check of the account in use doesn't use.
+  if (c.problem && a.state !== "active") return c.problem;
   const read = c.last_read_at ? `checked ${ago(c.last_read_at)}` : "not checked yet";
   return c.not_before && c.not_before > Date.now() ? `${read}, next after ${clock(c.not_before)}` : read;
 }
@@ -609,7 +609,7 @@ function renderHead() {
         a.state === "parked" && btn("Use now", "use", () => useNow(a), true),
         a.state === "parked" && btn("Pause", "pause", () => act(() => api.setPaused(a.id, true), () => `Paused ${a.label}`)),
         a.state === "paused" && btn("Resume", "pause", () => resume(a), true),
-        (a.state === "parked" || a.state === "paused") && btn("Check usage", "check", () => act(() => api.checkUsage(a.id), (res) => checkMessage(a.label, res))),
+        a.state !== "needs_login" && btn("Check usage", "check", () => act(() => api.checkUsage(a.id), (res) => checkMessage(a.label, res))),
         btn("Sign in again", "sign-in", () => openLogin(a), a.state === "needs_login"),
       ),
     );

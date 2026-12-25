@@ -70,7 +70,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Check the usage of accounts not in use with Claude Code's own `/usage` (no turn, no quota).
+    /// Check accounts' usage with Claude Code's own `/usage` (no turn, no quota).
     Check {
         /// Accounts to check (label, email or id); every account not in use when none are given.
         accounts: Vec<String>,
@@ -730,7 +730,9 @@ fn check_cmd(store: &Store, paths: &Paths, references: &[String], json: bool) ->
             .collect::<Result<Vec<_>>>()?
     };
     if accounts.is_empty() {
-        println!("No account to check: every account is in use or signed out.");
+        println!(
+            "No account to check: every account is in use or signed out. Name the account in use to check it."
+        );
         return Ok(());
     }
     let width = accounts.iter().map(|a| a.label.len()).max().unwrap_or(5);
