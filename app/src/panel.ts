@@ -15,6 +15,9 @@ export interface PanelContext {
 }
 
 const DAY_MS = 86_400_000;
+/** How long a chart stands before new readings redraw it. */
+const REDRAW_MS = 60_000;
+
 const IN_RANGE: Record<RangeDays, string> = { 1: "in the last 24 hours", 7: "in the last 7 days" };
 const VIEW_NAMES: Record<ChartView, string> = { usage: "Usage limits", cost: "API cost" };
 
@@ -37,6 +40,8 @@ export class ChartPanel {
   private view: ChartView;
   private metric: Metric = "weekly";
   private rangeDays: RangeDays = 7;
+  private drawnFor = "";
+  private drawnAt = 0;
   /** Renders started so far; a slower read that comes back after a later render started is dropped. */
   private renders = 0;
   private summary = h("div", { class: "chart-summary" });
@@ -144,9 +149,25 @@ export class ChartPanel {
     this.empty.hidden = false;
   }
 
+  /** Draw it again if its accounts or limits changed, or it was drawn a minute ago: it reads days of history. */
+  async update() {
+    if (this.drawnFor === this.basis() && Date.now() - this.drawnAt < REDRAW_MS) return;
+    await this.render();
+  }
+
+  /** What the chart shows besides its readings. */
+  private basis() {
+    const snap = this.ctx.snap();
+    if (!snap) return "";
+    const s = snap.settings;
+    return JSON.stringify([snap.active_id, s.swap_threshold_5h, s.swap_threshold_7d, snap.accounts.map((a) => [a.id, a.label, a.weekly_cap, a.weekly.effective])]);
+  }
+
   async render() {
     const render = ++this.renders;
     const snap = this.ctx.snap();
+    this.drawnFor = this.basis();
+    this.drawnAt = Date.now();
     this.sync();
     if (!snap || snap.accounts.length === 0) {
       replace(this.summary);
