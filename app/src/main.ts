@@ -1777,10 +1777,10 @@ async function refresh(): Promise<void> {
       // An account page whose account was removed elsewhere goes back to the overview.
       if (state.route.page === "account" && !snap.accounts.some((a) => state.route.page === "account" && a.id === state.route.id)) state.route = { page: "overview" };
       render();
-      if (state.route.page === "overview") await overviewChart.render();
+      if (state.route.page === "overview") await overviewChart.update();
       if (state.route.page === "cost") {
         loadCostTable();
-        await costChart.render();
+        await costChart.update();
       }
       if (state.route.page === "projects") loadProjectTable();
     } catch (e) {
@@ -1806,7 +1806,7 @@ window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () 
   overviewChart.refresh();
   costChart.refresh();
 });
-// Countdowns, effective usage and the plan move with the clock even when nothing is written.
-window.setInterval(() => refresh(), 30_000);
+// The app also sends store-changed every 30 seconds while the window can be seen: countdowns,
+// effective usage and the plan move with the clock even when nothing is written.
 render();
 refresh();
