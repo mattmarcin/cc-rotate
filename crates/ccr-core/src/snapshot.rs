@@ -1,5 +1,7 @@
 //! A read-only view of the pool for `status` and the desktop app.
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use serde::Serialize;
 
@@ -293,7 +295,8 @@ pub fn recent_events(store: &Store, limit: usize) -> Result<Vec<Event>> {
 /// The samples taken at or after `since_ms`, oldest first, after each account's usage just
 /// before it (`Store::current_usage_until`): the reading in force when a chart's range starts.
 /// Each window is at the account's usage as of the reading (`Store::usage_since`), so an idle
-/// session repeating older numbers does not pull the line down.
+/// session repeating older numbers does not pull the line down. A reading that repeats what its
+/// account's line already shows is left out (`changes_only`).
 pub fn series(store: &Store, since_ms: i64) -> Result<Vec<Sample>> {
     let mut out = Vec::new();
     for account in store.accounts()? {
@@ -301,7 +304,29 @@ pub fn series(store: &Store, since_ms: i64) -> Result<Vec<Sample>> {
     }
     out.sort_by_key(|s| s.ts);
     out.extend(store.usage_since(since_ms)?);
-    Ok(out)
+    Ok(changes_only(out))
+}
+
+/// The readings (oldest first) that change a window's usage or reset time from the account's
+/// reading before. A chart holds each value until the next one, so the rest draw nothing: every
+/// open session repeats its numbers twice a minute.
+fn changes_only(mut samples: Vec<Sample>) -> Vec<Sample> {
+    type Shown = (f64, Option<i64>);
+    let mut shown: HashMap<(i64, String), Shown> = HashMap::new();
+    samples.retain(|s| {
+        let mut changed = false;
+        for w in &s.windows {
+            // A window that had already reset when it was read counts as unused.
+            let now: Shown = match w.resets_at {
+                Some(r) if r * 1000 <= s.ts => (0.0, None),
+                resets_at => (w.pct, resets_at),
+            };
+            let last = shown.insert((s.account_id, w.name.clone()), now);
+            changed |= last != Some(now);
+        }
+        changed
+    });
+    samples
 }
 
 /// The swaps at or after `since_ms`, oldest first, for the usage chart's markers.
@@ -484,11 +509,47 @@ mod tests {
             .collect();
         assert_eq!(
             got,
-            vec![
-                (since - 60_000, 40.0),
-                (since, 45.0),
-                (since + 60_000, 45.0),
-            ]
+            vec![(since - 60_000, 40.0), (since, 45.0)],
+            "the reading that changes nothing is left out"
+        );
+    }
+
+    /// Readings that repeat their account's line are left out; a new value, a new reset time and
+    /// a window read after its reset are kept, each account and window on its own.
+    #[test]
+    fn a_series_keeps_only_the_changes() {
+        let at = |account_id: i64, ts_s: i64, windows: &[(&str, f64, i64)]| Sample {
+            ts: ts_s * 1000,
+            account_id,
+            profile: "rotate".into(),
+            session_id: None,
+            model: None,
+            windows: windows
+                .iter()
+                .map(|&(name, pct, resets)| SampleWindow {
+                    name: name.into(),
+                    pct,
+                    resets_at: Some(resets),
+                })
+                .collect(),
+        };
+        let kept: Vec<(i64, i64)> = changes_only(vec![
+            at(1, 10, &[("five_hour", 5.0, 100), ("seven_day", 1.0, 900)]),
+            at(1, 20, &[("five_hour", 5.0, 100), ("seven_day", 1.0, 900)]),
+            at(2, 30, &[("five_hour", 5.0, 100)]),
+            at(1, 40, &[("seven_day", 1.0, 900)]),
+            at(1, 50, &[("five_hour", 5.0, 100), ("seven_day", 2.0, 900)]),
+            at(2, 60, &[("five_hour", 5.0, 200)]),
+            at(1, 110, &[("five_hour", 5.0, 100)]),
+            at(1, 120, &[("five_hour", 5.0, 100)]),
+            at(1, 130, &[("five_hour", 5.0, 300)]),
+        ])
+        .iter()
+        .map(|s| (s.account_id, s.ts / 1000))
+        .collect();
+        assert_eq!(
+            kept,
+            vec![(1, 10), (2, 30), (1, 50), (2, 60), (1, 110), (1, 130)]
         );
     }
 

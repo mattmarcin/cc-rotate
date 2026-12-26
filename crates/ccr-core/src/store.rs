@@ -2219,9 +2219,15 @@ impl Store {
         until_ms: i64,
         usage: bool,
     ) -> Result<Vec<Sample>> {
+        // Named only when given, so that one account's readings come from `samples_account_ts`.
+        let account = |column: &str| match account_id {
+            Some(_) => format!("{column} = ?2"),
+            None => "?2 IS NULL".to_string(),
+        };
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT {SAMPLE_COLS} FROM samples
-             WHERE ts >= ?1 AND ts <= ?3 AND (?2 IS NULL OR account_id = ?2) ORDER BY ts, id"
+             WHERE ts >= ?1 AND ts <= ?3 AND {} ORDER BY ts, id",
+            account("account_id")
         ))?;
         let mut samples: Vec<(i64, Sample)> = stmt
             .query_map(params![since_ms, account_id, until_ms], sample_from_row)?
@@ -2239,8 +2245,9 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT w.sample_id, w.name, {pct}, w.resets_at FROM sample_windows w
              JOIN samples s ON s.id = w.sample_id
-             WHERE s.ts >= ?1 AND s.ts <= ?3 AND (?2 IS NULL OR s.account_id = ?2)
-             ORDER BY w.name"
+             WHERE s.ts >= ?1 AND s.ts <= ?3 AND {}
+             ORDER BY w.name",
+            account("s.account_id")
         ))?;
         let rows = stmt.query_map(params![since_ms, account_id, until_ms], |r| {
             Ok((
@@ -2263,11 +2270,19 @@ impl Store {
 
     /// Every window name recorded for an account within the retention period.
     pub fn window_names(&self, account_id: i64) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT DISTINCT name FROM sample_windows WHERE account_id = ?1 ORDER BY name",
+        // One index seek per name: DISTINCT walks every row the account has, and this runs on
+        // every status line tick.
+        let mut next = self.conn.prepare_cached(
+            "SELECT MIN(name) FROM sample_windows WHERE account_id = ?1 AND name > ?2",
         )?;
-        let rows = stmt.query_map([account_id], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut names: Vec<String> = Vec::new();
+        while let Some(name) = next.query_row(
+            params![account_id, names.last().map_or("", String::as_str)],
+            |r| r.get::<_, Option<String>>(0),
+        )? {
+            names.push(name);
+        }
+        Ok(names)
     }
 
     /// The distinct reset times recorded for one of an account's windows that are at or after
@@ -2278,12 +2293,20 @@ impl Store {
         name: &str,
         since_s: i64,
     ) -> Result<Vec<i64>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT DISTINCT resets_at FROM sample_windows
-             WHERE account_id = ?1 AND name = ?2 AND resets_at >= ?3 ORDER BY resets_at",
+        // One index seek per reset time, as in `window_names`.
+        let mut next = self.conn.prepare_cached(
+            "SELECT MIN(resets_at) FROM sample_windows
+             WHERE account_id = ?1 AND name = ?2 AND resets_at >= ?3",
         )?;
-        let rows = stmt.query_map(params![account_id, name, since_s], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut resets: Vec<i64> = Vec::new();
+        let mut from = since_s;
+        while let Some(at) = next.query_row(params![account_id, name, from], |r| {
+            r.get::<_, Option<i64>>(0)
+        })? {
+            resets.push(at);
+            from = at + 1;
+        }
+        Ok(resets)
     }
 
     /// The highest reading of each of an account's windows named `name` whose reset time is in

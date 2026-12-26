@@ -1,6 +1,10 @@
 //! Polls the store once a second. When another process commits (a statusline tick, a swap,
-//! a CLI command) it tells the UI to refresh and turns new attention-worthy events into native
-//! notifications. Every 5 seconds it runs the background sync (write-back, dead logins,
+//! a CLI command) it turns new attention-worthy events into native notifications, and at most
+//! every 5 seconds it updates the tray and tells the UI to refresh. With many sessions open
+//! something commits every second, so a refresh for each would never stop. The UI is told only
+//! while its window can be seen, and again as soon as it is.
+//!
+//! Every 5 seconds it runs the background sync (write-back, dead logins,
 //! switching back to an account without a weekly limit), and every 30 seconds it refreshes the tray
 //! tooltip and checks whether an exhausted pool has an account ready again, since both move
 //! with the clock even when nothing is written. Every minute it starts the next background job
@@ -11,24 +15,30 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ccr_core::snapshot::Snapshot;
 use ccr_core::store::{Event, Store, kind};
 use ccr_core::usage_check::{self, Due, Trigger};
 use ccr_core::{Paths, snapshot, statusline, swap, time};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 pub const CHANGED: &str = "store-changed";
 
 const SYNC_EVERY_S: u64 = 5;
 const STATUS_EVERY_S: u64 = 30;
+const REFRESH_AT_MOST_EVERY: Duration = Duration::from_secs(5);
 const CHECK_EVERY_S: u64 = 60;
 
 #[derive(Default)]
 struct Watch {
     last_version: Option<i64>,
+    /// Something was committed since the last refresh.
+    stale: bool,
+    refreshed_at: Option<Instant>,
+    /// The window could be seen at the last tick.
+    visible: bool,
     last_event_id: Option<i64>,
     /// Whether the pool was exhausted at the last status check.
     exhausted: Option<bool>,
@@ -113,9 +123,24 @@ fn run(app: &AppHandle, store: &Store, paths: &Paths, watch: &mut Watch) {
         };
         if watch.last_version != Some(version) {
             watch.last_version = Some(version);
-            refresh(app, store, paths, watch);
-        } else if tick.is_multiple_of(STATUS_EVERY_S) {
+            watch.stale = true;
+            announce(app, store, watch);
+        }
+        let visible = window_visible(app);
+        let opened = visible && !watch.visible;
+        watch.visible = visible;
+        let rested = watch
+            .refreshed_at
+            .is_none_or(|t| t.elapsed() >= REFRESH_AT_MOST_EVERY);
+        // Countdowns and the plan move with the clock too, so every 30 seconds without a commit.
+        let refresh = (watch.stale && rested) || tick.is_multiple_of(STATUS_EVERY_S);
+        if refresh {
+            watch.stale = false;
+            watch.refreshed_at = Some(Instant::now());
             status(app, store, paths, watch);
+        }
+        if visible && (refresh || opened) {
+            let _ = app.emit(CHANGED, ());
         }
         tick += 1;
         std::thread::sleep(Duration::from_secs(1));
@@ -152,10 +177,14 @@ fn start_due_check(store: &Store, paths: &Paths, checking: &Arc<AtomicBool>) {
     });
 }
 
-fn refresh(app: &AppHandle, store: &Store, paths: &Paths, watch: &mut Watch) {
-    let _ = app.emit(CHANGED, ());
-    status(app, store, paths, watch);
+/// Whether the window is open and not minimized. When it can't be told, it counts as seen.
+fn window_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .is_some_and(|w| w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false))
+}
 
+/// Notifications for the events logged since the last look.
+fn announce(app: &AppHandle, store: &Store, watch: &mut Watch) {
     match watch.last_event_id {
         None => {
             watch.last_event_id = Some(
