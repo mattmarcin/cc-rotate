@@ -199,6 +199,8 @@ Usage checks read the accounts that are not in use:
 - While the app runs, it checks one account a minute that has not been read for `usage_check_interval_s` (an hour by default), in the order the accounts would be used.
 - Before a swap uses an account whose usage data is older than `usage_check_max_age_s` (15 minutes), the swap checks it first and picks again if it turns out to be used up, up to three accounts per swap.
 - `cc-rotate-ctl check` checks every account that is not in use now, and an account's page in the app has **Check usage** for that account.
+  Both can check the account in use too (`cc-rotate-ctl check <label>`), with a copy of its login that Claude Code cannot renew.
+  If that shows it at a limit, the app swaps as usual.
 - Anthropic only answers a few usage requests per login in a while, and asks to wait, sometimes up to an hour, when there were too many. cc-rotate does not check that account again before then.
 - If Claude Code renews the account's login during a check, cc-rotate stores the renewed login, as it does for the account in use.
 - Paused accounts are only checked when you ask, and `cc-rotate-ctl config usage_checks false` turns the automatic checks off.
@@ -348,7 +350,7 @@ When its input or output isn't a terminal, it prints the status once and exits.
 | `cc-rotate-ctl report` | How much of its limits each account used, week by week, over the last 4 weeks, and what that use would have cost at API prices. `--weeks <n>` looks further back, `--json` prints the numbers. |
 | `cc-rotate-ctl next` | The account the next swap would pick, and why. `--explain` lists every account in order with a reason. |
 | `cc-rotate-ctl swap` | Swap now to the next pick. `--to <label>` picks one. |
-| `cc-rotate-ctl check [<label>...]` | Read the usage of accounts not in use now with Claude Code's `/usage`, all of them when none are listed. |
+| `cc-rotate-ctl check [<label>...]` | Read the usage of the listed accounts now with Claude Code's `/usage`, or of every account not in use when none are listed. |
 | `cc-rotate-ctl login` | Add an account. `--relogin <label>` signs an existing account in again. `--from-profile <name>` adds the account another profile uses. |
 | `cc-rotate-ctl profiles` | List your other Claude Code profiles and the account each belongs to. |
 | `cc-rotate-ctl pause <label>` / `resume <label>` | Keep an account out of rotation, or bring it back. |

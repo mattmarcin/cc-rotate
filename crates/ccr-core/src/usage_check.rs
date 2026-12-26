@@ -27,11 +27,12 @@
 //!   be read), the account is held back from swaps until a check settles it, and that check
 //!   makes Claude Code renew: the login either works (and is stored) or is rejected.
 //!
-//! The account in use is only read by `confirm_active`: to confirm a threshold swap, and now and
-//! then when the status line asks (spec section 20.4: readings it could not attribute, paid extra
-//! usage, a window limited to one model family), or when the app sees sessions at work that have no
-//! status line (section 20.6). It uses a copy of the profile's login whose
-//! refresh token is removed, so Claude Code cannot renew it.
+//! The account in use is only read as `confirm_active` does: when the user asks (`check` with
+//! `Trigger::Manual`), to confirm a threshold swap, now and then when the status line asks (spec
+//! section 20.4: readings it could not attribute, paid extra usage, a window limited to one model
+//! family), or when the app sees sessions at work that have no status line (section 20.6). It
+//! uses a copy of the profile's login whose refresh token is removed, so Claude Code cannot
+//! renew it.
 //!
 //! The usage endpoint limits how often each login may ask: it answers 429 with a `retry-after` of
 //! up to an hour. Claude Code logs that wait in its debug log, and automatic checks of the
@@ -678,7 +679,8 @@ fn warm_up_with_keychain(
     })
 }
 
-/// Check one account's usage with Claude Code's `/usage`.
+/// Check one account's usage with Claude Code's `/usage`. The account in use is only checked when
+/// the user asks, the way `confirm_active` reads it.
 pub fn check(
     store: &Store,
     paths: &Paths,
@@ -714,6 +716,19 @@ fn check_with_keychain(
     run: &dyn Fn(&Path) -> Result<Run>,
     keychain_ok: &dyn Fn() -> bool,
 ) -> Result<CheckOutcome> {
+    // Its stored login is the one the profile's sessions use, so `job` never runs with it.
+    if trigger == Trigger::Manual
+        && store
+            .account(account_id)?
+            .is_some_and(|a| a.state == AccountState::Active)
+    {
+        if !keychain_ok() {
+            return Ok(CheckOutcome::Skipped {
+                why: KEYCHAIN_UNUSABLE.into(),
+            });
+        }
+        return confirm_with(store, paths, Some(account_id), run);
+    }
     job(
         store,
         paths,
@@ -795,7 +810,7 @@ fn job(
     };
     match account.state {
         AccountState::Active => {
-            return skipped("it's in use, so its usage comes from the status line");
+            return skipped("it's in use now");
         }
         AccountState::NeedsLogin => return skipped("it's signed out"),
         AccountState::Paused if trigger != Trigger::Manual => return skipped("it's paused"),
@@ -1410,7 +1425,7 @@ pub fn remove_account(store: &Store, paths: &Paths, account_id: i64) -> Result<(
 /// login without its refresh token, so Claude Code cannot renew (and so retire) the login the
 /// profile's sessions use; when the access token is about to expire there is no check.
 pub fn confirm_active(store: &Store, paths: &Paths) -> Result<CheckOutcome> {
-    confirm_with(store, paths, &|scratch| {
+    confirm_with(store, paths, None, &|scratch| {
         run_claude(
             &login::claude_executable(store)?,
             scratch,
@@ -1419,9 +1434,11 @@ pub fn confirm_active(store: &Store, paths: &Paths) -> Result<CheckOutcome> {
     })
 }
 
+/// `asked`: the account the user asked to check, which reads it with automatic checks off too.
 fn confirm_with(
     store: &Store,
     paths: &Paths,
+    asked: Option<i64>,
     run: &dyn Fn(&Path) -> Result<Run>,
 ) -> Result<CheckOutcome> {
     let skipped = |why: &str| {
@@ -1429,7 +1446,7 @@ fn confirm_with(
             why: why.to_string(),
         })
     };
-    if !store.settings()?.usage_checks {
+    if asked.is_none() && !store.settings()?.usage_checks {
         return skipped("usage checks are off");
     }
     if let Some(why) = checks_possible(store, paths)? {
@@ -1438,11 +1455,18 @@ fn confirm_with(
     let Some(active) = store.active_account()? else {
         return skipped("no account is in use");
     };
+    if asked.is_some_and(|id| id != active.id) {
+        return skipped("a swap just moved off it");
+    }
     let Some(mut oauth) = paths.credentials().read_oauth()? else {
         return skipped("the profile has no login");
     };
     let expires = oauth.get("expiresAt").and_then(Value::as_i64).unwrap_or(0);
-    if expires < time::now_ms() + 120_000 {
+    let left = expires - time::now_ms();
+    if left <= 0 {
+        return skipped("its login has expired, and Claude Code renews it with the next request");
+    }
+    if left < 120_000 {
         return skipped("its login is about to be renewed");
     }
     oauth["refreshToken"] = json!("");
@@ -1486,10 +1510,11 @@ fn confirm_with(
     // of the stored login (it has a `problem`) stays.
     store.immediate(|s| {
         let mut st = state(s, active.id)?;
-        if st.problem.is_none() && st.not_before.take().is_some() {
-            save_state(s, active.id, &st)?;
+        st.last_read_at = Some(now);
+        if st.problem.is_none() {
+            st.not_before = None;
         }
-        Ok(())
+        save_state(s, active.id, &st)
     })?;
     if let Some(extra) = &report.extra_usage {
         store.set_extra_usage(active.id, extra, report.fetched_at_ms)?;
@@ -2261,7 +2286,7 @@ mod tests {
             ..Default::default()
         });
         let before = time::now_ms();
-        let out = confirm_with(&e.store, &e.paths, &run).unwrap();
+        let out = confirm_with(&e.store, &e.paths, None, &run).unwrap();
         let CheckOutcome::RateLimited { until } = out else {
             panic!("{out:?}")
         };
@@ -2274,7 +2299,7 @@ mod tests {
             pct: 40.0,
             ..Default::default()
         });
-        let out = confirm_with(&e.store, &e.paths, &run).unwrap();
+        let out = confirm_with(&e.store, &e.paths, None, &run).unwrap();
         assert!(matches!(out, CheckOutcome::Read { .. }), "{out:?}");
         assert_eq!(state(&e.store, a).unwrap().not_before, None);
     }
@@ -2624,6 +2649,62 @@ mod tests {
         assert_eq!(state(&e.store, a).unwrap(), CheckState::default());
     }
 
+    /// "Check usage" on the account in use reads it with a login Claude Code cannot renew, with
+    /// automatic checks off and while the endpoint's wait runs too. Nothing but the user does.
+    #[test]
+    fn the_user_can_check_the_account_in_use() {
+        let e = env();
+        let a = account(&e, "a", "ua", AccountState::Active);
+        credfile::write_oauth(&e.paths.credentials_file(), &oauth("a-live")).unwrap();
+        e.store.set_setting("usage_checks", Some("false")).unwrap();
+        let wait = CheckState {
+            not_before: Some(time::now_ms() + 600_000),
+            ..Default::default()
+        };
+        save_state(&e.store, a, &wait).unwrap();
+        let run = |dir: &Path| {
+            let creds = std::fs::read_to_string(dir.join(".credentials.json")).unwrap();
+            let creds: Value = serde_json::from_str(&creds).unwrap();
+            assert_eq!(creds["claudeAiOauth"]["accessToken"], "access-a-live");
+            assert_eq!(creds["claudeAiOauth"]["refreshToken"], "");
+            fake(Fake {
+                stamp: Some("ua".into()),
+                pct: 40.0,
+                ..Default::default()
+            })(dir)
+        };
+        let before = time::now_ms();
+        let out = check_with(&e.store, &e.paths, a, Trigger::Manual, &run).unwrap();
+        assert!(matches!(out, CheckOutcome::Read { .. }), "{out:?}");
+        let sample = e.store.last_sample(a).unwrap().unwrap();
+        assert_eq!(sample.windows[0].pct, 40.0);
+        let st = state(&e.store, a).unwrap();
+        assert!(st.last_read_at.is_some_and(|t| t >= before));
+        assert_eq!(st.not_before, None, "the endpoint answered");
+        assert_eq!(scratch_dirs_left(&e), 0);
+
+        e.store.set_setting("usage_checks", Some("true")).unwrap();
+        let never = |_: &Path| -> Result<Run> { panic!("must not run") };
+        for trigger in [Trigger::Background, Trigger::BeforeSwap] {
+            let out = check_with(&e.store, &e.paths, a, trigger, &never).unwrap();
+            assert!(matches!(out, CheckOutcome::Skipped { .. }), "{out:?}");
+        }
+        let locked = || false;
+        let out =
+            check_with_keychain(&e.store, &e.paths, a, Trigger::Manual, &never, &locked).unwrap();
+        assert!(matches!(out, CheckOutcome::Skipped { .. }), "{out:?}");
+
+        // Its login ran out while no session was working: only a session's request renews it.
+        let mut expired = oauth("a-live");
+        expired["expiresAt"] = json!(time::now_ms() - 1);
+        credfile::write_oauth(&e.paths.credentials_file(), &expired).unwrap();
+        let out = check_with(&e.store, &e.paths, a, Trigger::Manual, &never).unwrap();
+        assert!(
+            matches!(&out, CheckOutcome::Skipped { why } if why.contains("has expired")),
+            "{out:?}"
+        );
+    }
+
     #[test]
     fn confirming_the_active_account_cannot_renew_its_login() {
         let e = env();
@@ -2642,7 +2723,7 @@ mod tests {
                 ..Default::default()
             })(dir)
         };
-        let out = confirm_with(&e.store, &e.paths, &run).unwrap();
+        let out = confirm_with(&e.store, &e.paths, None, &run).unwrap();
         assert!(matches!(out, CheckOutcome::Read { .. }), "{out:?}");
         let given = given.into_inner().unwrap().unwrap();
         assert_eq!(given["refreshToken"], "", "no refresh token, so no renewal");
